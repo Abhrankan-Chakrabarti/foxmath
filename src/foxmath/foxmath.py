@@ -7,10 +7,15 @@ One binary. Clean. Educational. Safe.
 from __future__ import annotations
 
 import argparse
+import base64
+import os
 import sys
 import json
 import random
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import Counter
 from decimal import Decimal, getcontext
 from importlib import metadata
@@ -2800,6 +2805,177 @@ def _has_stdin_data() -> bool:
     """
     return not sys.stdin.isatty()
 
+_DEFAULT_FACTORDB_URL = "https://abhrankan.duckdns.org/crypto-api/v1/factordb"
+
+
+def _resolve_factordb_url(api_url: str | None = None) -> str:
+    base = api_url or os.environ.get("FOXMATH_FACTORDB_URL") or _DEFAULT_FACTORDB_URL
+    return base.rstrip("/")
+
+
+def _factordb_request(
+    path: str,
+    *,
+    method: str = "GET",
+    payload: dict | None = None,
+    api_url: str | None = None,
+    auth: tuple[str, str] | None = None,
+    timeout: float = 10.0,
+):
+    url = f"{_resolve_factordb_url(api_url)}{path}"
+    headers = {"Accept": "application/json", "User-Agent": f"foxmath/{_package_version()}"}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    creds = auth
+    if creds is None:
+        env_user = os.environ.get("FOXMATH_FACTORDB_USER")
+        env_pass = os.environ.get("FOXMATH_FACTORDB_PASS")
+        if env_user and env_pass is not None:
+            creds = (env_user, env_pass)
+    if creds is not None:
+        token = base64.b64encode(f"{creds[0]}:{creds[1]}".encode("utf-8")).decode("ascii")
+        headers["Authorization"] = f"Basic {token}"
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            detail = json.loads(body).get("error", body)
+        except Exception:
+            detail = body or exc.reason
+        raise RuntimeError(f"FactorDB HTTP {exc.code}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"FactorDB connection failed: {exc.reason}") from exc
+
+
+def factordb_lookup(n: int | str, api_url: str | None = None, timeout: float = 10.0) -> dict:
+    """Query the crypto-lab FactorDB lookup endpoint for integer n."""
+    n_str = str(n).strip()
+    if not n_str or not n_str.isdigit() or int(n_str) <= 0:
+        raise ValueError("n must be a positive decimal integer")
+    query = urllib.parse.urlencode({"n": n_str})
+    return _factordb_request(f"/lookup?{query}", api_url=api_url, timeout=timeout)
+
+
+def factordb_submit(
+    n: int | str,
+    factors: list[int | str],
+    method: str = "foxmath",
+    api_url: str | None = None,
+    auth: tuple[str, str] | None = None,
+    timeout: float = 10.0,
+) -> dict:
+    """Submit one or more known factors of n to the crypto-lab FactorDB endpoint."""
+    n_str = str(n).strip()
+    if not n_str or not n_str.isdigit() or int(n_str) <= 0:
+        raise ValueError("n must be a positive decimal integer")
+    factor_strs = [str(f).strip() for f in factors if str(f).strip()]
+    if not factor_strs:
+        raise ValueError("At least one factor must be provided")
+    payload = {"n": n_str, "factors": factor_strs, "method": method}
+    return _factordb_request(
+        "/submit",
+        method="POST",
+        payload=payload,
+        api_url=api_url,
+        auth=auth,
+        timeout=timeout,
+    )
+
+
+def factordb_stats(api_url: str | None = None, timeout: float = 10.0) -> dict:
+    """Fetch aggregate FactorDB statistics from crypto-lab."""
+    return _factordb_request("/stats", api_url=api_url, timeout=timeout)
+
+
+def factordb_recent(
+    limit: int = 20, api_url: str | None = None, timeout: float = 10.0
+) -> list[dict]:
+    """Fetch recently updated FactorDB records from crypto-lab."""
+    query = urllib.parse.urlencode({"limit": limit})
+    return _factordb_request(f"/recent?{query}", api_url=api_url, timeout=timeout)
+
+
+def format_factordb_lookup(data: dict) -> str:
+    """Format a FactorDB lookup/submit record for terminal display."""
+    status = data.get("status", "?")
+    digits = data.get("digits", len(str(data.get("n", ""))))
+    n_val = data.get("n", "")
+    lines = [f"Status: {status}", f"Digits: {digits}", "", str(n_val)]
+
+    known = data.get("known_factors") or []
+    remaining = data.get("remaining")
+    if known and not (len(known) == 1 and known[0].get("exponent", 1) == 1 and str(known[0].get("factor")) == str(n_val)):
+        parts = []
+        for entry in known:
+            fac = str(entry.get("factor", ""))
+            exp = int(entry.get("exponent", 1))
+            parts.append(f"{fac}^{exp}" if exp > 1 else fac)
+        if remaining:
+            parts.append(f"{remaining} (remaining)")
+        lines.append(f"= {' × '.join(parts)}")
+    elif remaining and str(remaining) != str(n_val):
+        lines.append(f"Remaining: {remaining}")
+    return "\n".join(lines)
+
+
+def format_factordb_tree(data: dict) -> str:
+    """Format a FactorDB record as an ASCII factor tree."""
+    n_val = str(data.get("n", ""))
+    known = data.get("known_factors") or []
+    remaining = data.get("remaining")
+
+    children = []
+    for entry in known:
+        fac = str(entry.get("factor", ""))
+        exp = int(entry.get("exponent", 1))
+        children.append(f"{fac}^{exp}" if exp > 1 else fac)
+    if remaining:
+        rem_str = str(remaining)
+        children.append(f"{rem_str} (c{len(rem_str)})")
+
+    if not children:
+        return n_val
+    lines = [n_val]
+    last_idx = len(children) - 1
+    for idx, child in enumerate(children):
+        branch = "└── " if idx == last_idx else "├── "
+        lines.append(f"{branch}{child}")
+    return "\n".join(lines)
+
+
+def format_factordb_stats(data: dict) -> str:
+    """Format FactorDB aggregate statistics for terminal display."""
+    lines = [
+        f"Records:        {data.get('records', 0)}",
+        f"Primes:         {data.get('primes', 0)}",
+        f"Probable Prime: {data.get('probable_primes', 0)}",
+        f"Composites:     {data.get('composites', 0) + data.get('composite_factored', 0)}",
+        f"Fully Factored: {data.get('fully_factored', 0)}",
+        f"Largest Digits: {data.get('largest_digits', 0)}",
+    ]
+    return "\n".join(lines)
+
+
+def format_factordb_recent(entries: list) -> str:
+    """Format recent FactorDB records for terminal display."""
+    if not entries:
+        return "No stored FactorDB records yet."
+    lines = []
+    for entry in entries:
+        n_val = str(entry.get("n", ""))
+        digits = entry.get("digits", len(n_val))
+        status = entry.get("status", "?")
+        lines.append(f"{status:3}  {digits:>4}d  {n_val}")
+    return "\n".join(lines)
+
+
 def get_command():
     """Support symlinks: foxmath-legendre, foxmath-pi, etc."""
     name = Path(sys.argv[0]).stem.lower()
@@ -3063,6 +3239,31 @@ def main():
     challenge.add_argument("--seed", type=int, help="Random seed for reproducible problem sets")
     challenge.add_argument("--reveal", action="store_true",
                             help="Print problems with answers, no prompting (worksheet mode)")
+
+    # FactorDB lookup, submit, stats & recent
+    lookup_cmd = subparsers.add_parser("lookup", help="Query FactorDB knowledge layer for integer n")
+    lookup_cmd.add_argument("n", type=str, help="Positive decimal integer to look up")
+    lookup_cmd.add_argument("--tree", action="store_true", help="Display an ASCII factor tree")
+    lookup_cmd.add_argument("--api-url", type=str, default=None, help="Override FactorDB API base URL")
+    lookup_cmd.add_argument("--timeout", type=float, default=10.0, help="HTTP timeout in seconds (default: 10)")
+
+    submit_cmd = subparsers.add_parser("submit", help="Submit known factor(s) of n to FactorDB")
+    submit_cmd.add_argument("n", type=str, help="Positive decimal integer n")
+    submit_cmd.add_argument("factors", nargs="+", type=str, help="Known factor(s) of n")
+    submit_cmd.add_argument("--method", type=str, default="foxmath", help="Discovery method tag (default: foxmath)")
+    submit_cmd.add_argument("--api-url", type=str, default=None, help="Override FactorDB API base URL")
+    submit_cmd.add_argument("--user", type=str, default=None, help="Basic auth username (or set FOXMATH_FACTORDB_USER)")
+    submit_cmd.add_argument("--password", type=str, default=None, help="Basic auth password (or set FOXMATH_FACTORDB_PASS)")
+    submit_cmd.add_argument("--timeout", type=float, default=10.0, help="HTTP timeout in seconds (default: 10)")
+
+    stats_cmd = subparsers.add_parser("stats", help="Show FactorDB aggregate database statistics")
+    stats_cmd.add_argument("--api-url", type=str, default=None, help="Override FactorDB API base URL")
+    stats_cmd.add_argument("--timeout", type=float, default=10.0, help="HTTP timeout in seconds (default: 10)")
+
+    recent_cmd = subparsers.add_parser("recent", help="Show recently updated FactorDB records")
+    recent_cmd.add_argument("--limit", type=int, default=20, help="Maximum records to display (default: 20)")
+    recent_cmd.add_argument("--api-url", type=str, default=None, help="Override FactorDB API base URL")
+    recent_cmd.add_argument("--timeout", type=float, default=10.0, help="HTTP timeout in seconds (default: 10)")
 
     args = parser.parse_args(argv)
 
@@ -3659,6 +3860,41 @@ def main():
                 })
                 if not json_output:
                     print(f"\nScore: {score}/{args.count}")
+
+        elif cmd == "lookup" or args.command == "lookup":
+            data = factordb_lookup(args.n, api_url=args.api_url, timeout=args.timeout)
+            result.update({"command": "lookup", **data})
+            if not json_output:
+                if args.tree:
+                    print(f"Status: {data.get('status', '?')}\nDigits: {data.get('digits', '')}\n\n{format_factordb_tree(data)}")
+                else:
+                    print(format_factordb_lookup(data))
+
+        elif cmd == "submit" or args.command == "submit":
+            auth = (args.user, args.password) if (args.user is not None and args.password is not None) else None
+            data = factordb_submit(
+                args.n,
+                args.factors,
+                method=args.method,
+                api_url=args.api_url,
+                auth=auth,
+                timeout=args.timeout,
+            )
+            result.update({"command": "submit", **data})
+            if not json_output:
+                print(format_factordb_lookup(data))
+
+        elif cmd == "stats" or args.command == "stats":
+            data = factordb_stats(api_url=args.api_url, timeout=args.timeout)
+            result.update({"command": "stats", **data})
+            if not json_output:
+                print(format_factordb_stats(data))
+
+        elif cmd == "recent" or args.command == "recent":
+            entries = factordb_recent(limit=args.limit, api_url=args.api_url, timeout=args.timeout)
+            result.update({"command": "recent", "entries": entries})
+            if not json_output:
+                print(format_factordb_recent(entries))
 
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)

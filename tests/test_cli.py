@@ -1200,6 +1200,215 @@ class TestLongRunFeedbackCLI(unittest.TestCase):
         self.assertIn("Mersenne prime exponents p <= 1:", out)
         self.assertIn("(0 primes)", out)
 
+
+class TestFactorDbCLI(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import http.server
+        import json as _json
+        import threading
+        import urllib.parse
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                params = urllib.parse.parse_qs(parsed.query)
+                if parsed.path == "/lookup":
+                    n = params.get("n", [""])[0]
+                    if n == "9999999967":
+                        body = {
+                            "cached": False,
+                            "n": "9999999967",
+                            "digits": 10,
+                            "status": "P",
+                            "known_factors": [{"factor": "9999999967", "exponent": 1}],
+                            "remaining": None,
+                            "history": [],
+                            "updated_at": 1796463269,
+                        }
+                    else:
+                        body = {
+                            "cached": True,
+                            "n": "1000036000099",
+                            "digits": 13,
+                            "status": "FF",
+                            "known_factors": [
+                                {"factor": "1000003", "exponent": 1},
+                                {"factor": "1000033", "exponent": 1},
+                            ],
+                            "remaining": None,
+                            "history": [{"factor": "1000003", "method": "ecm", "timestamp": 1}],
+                            "updated_at": 1796463270,
+                        }
+                    raw = _json.dumps(body).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                elif parsed.path == "/stats":
+                    body = {
+                        "records": 2,
+                        "primes": 1,
+                        "probable_primes": 0,
+                        "composites": 0,
+                        "composite_factored": 0,
+                        "fully_factored": 1,
+                        "units": 0,
+                        "largest_digits": 13,
+                    }
+                    raw = _json.dumps(body).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                elif parsed.path == "/recent":
+                    body = [
+                        {
+                            "n": "1000036000099",
+                            "digits": 13,
+                            "status": "FF",
+                            "updated_at": 1796463270,
+                        }
+                    ]
+                    raw = _json.dumps(body).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                if self.path == "/submit":
+                    if self.headers.get("Authorization") != "Basic dXNlcjpwYXNz":
+                        self.send_response(401)
+                        self.end_headers()
+                        return
+                    length = int(self.headers.get("Content-Length", "0"))
+                    req = _json.loads(self.rfile.read(length).decode("utf-8"))
+                    body = {
+                        "n": req["n"],
+                        "digits": len(req["n"]),
+                        "status": "FF",
+                        "known_factors": [
+                            {"factor": "1000003", "exponent": 1},
+                            {"factor": "1000033", "exponent": 1},
+                        ],
+                        "remaining": None,
+                        "history": [{"factor": req["factors"][0], "method": req["method"], "timestamp": 2}],
+                        "updated_at": 1796463271,
+                    }
+                    raw = _json.dumps(body).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                elif parsed.path == "/stats":
+                    body = {
+                        "records": 2,
+                        "primes": 1,
+                        "probable_primes": 0,
+                        "composites": 0,
+                        "composite_factored": 0,
+                        "fully_factored": 1,
+                        "units": 0,
+                        "largest_digits": 13,
+                    }
+                    raw = _json.dumps(body).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                elif parsed.path == "/recent":
+                    body = [
+                        {
+                            "n": "1000036000099",
+                            "digits": 13,
+                            "status": "FF",
+                            "updated_at": 1796463270,
+                        }
+                    ]
+                    raw = _json.dumps(body).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base_url = f"http://127.0.0.1:{cls.port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_lookup_prime_and_factored_formatting(self):
+        code, out, err = run("lookup", "9999999967", "--api-url", self.base_url)
+        self.assertEqual(code, 0, err)
+        self.assertIn("Status: P", out)
+        self.assertIn("Digits: 10", out)
+        self.assertIn("9999999967", out)
+
+        code2, out2, err2 = run("lookup", "1000036000099", "--api-url", self.base_url)
+        self.assertEqual(code2, 0, err2)
+        self.assertIn("Status: FF", out2)
+        self.assertIn("= 1000003 × 1000033", out2)
+
+    def test_lookup_json_and_submit_auth(self):
+        import json as _json
+        code, out, err = run("lookup", "9999999967", "--api-url", self.base_url, "--json")
+        self.assertEqual(code, 0, err)
+        parsed = _json.loads(out)
+        self.assertEqual(parsed["command"], "lookup")
+        self.assertEqual(parsed["status"], "P")
+
+        code_unauth, _, err_unauth = run(
+            "submit", "1000036000099", "1000003", "--api-url", self.base_url
+        )
+        self.assertEqual(code_unauth, 1)
+        self.assertIn("401", err_unauth)
+
+        code_ok, out_ok, err_ok = run(
+            "submit", "1000036000099", "1000003",
+            "--api-url", self.base_url,
+            "--user", "user",
+            "--password", "pass",
+        )
+        self.assertEqual(code_ok, 0, err_ok)
+        self.assertIn("Status: FF", out_ok)
+        self.assertIn("= 1000003 × 1000033", out_ok)
+
+    def test_lookup_tree_stats_and_recent(self):
+        code_tree, out_tree, err_tree = run(
+            "lookup", "1000036000099", "--tree", "--api-url", self.base_url
+        )
+        self.assertEqual(code_tree, 0, err_tree)
+        self.assertIn("├── 1000003", out_tree)
+        self.assertIn("└── 1000033", out_tree)
+
+        code_stats, out_stats, err_stats = run("stats", "--api-url", self.base_url)
+        self.assertEqual(code_stats, 0, err_stats)
+        self.assertIn("Records:        2", out_stats)
+        self.assertIn("Fully Factored: 1", out_stats)
+
+        code_recent, out_recent, err_recent = run(
+            "recent", "--limit", "5", "--api-url", self.base_url
+        )
+        self.assertEqual(code_recent, 0, err_recent)
+        self.assertIn("FF", out_recent)
+        self.assertIn("1000036000099", out_recent)
+
+
 if __name__ == "__main__":
     unittest.main()
 

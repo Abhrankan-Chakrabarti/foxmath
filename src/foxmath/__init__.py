@@ -53,6 +53,14 @@ from foxmath.foxmath import (
     dh_keygen,
     dh_derive,
     dh_crack,
+    factordb_lookup,
+    factordb_submit,
+    factordb_stats,
+    factordb_recent,
+    format_factordb_lookup,
+    format_factordb_tree,
+    format_factordb_stats,
+    format_factordb_recent,
 )
 
 __all__ = [
@@ -108,4 +116,12 @@ __all__ = [
     "dh_keygen",
     "dh_derive",
     "dh_crack",
+    "factordb_lookup",
+    "factordb_submit",
+    "factordb_stats",
+    "factordb_recent",
+    "format_factordb_lookup",
+    "format_factordb_tree",
+    "format_factordb_stats",
+    "format_factordb_recent",
 ]
