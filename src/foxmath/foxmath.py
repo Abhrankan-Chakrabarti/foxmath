@@ -2728,7 +2728,8 @@ def cmd_repl() -> None:
         "Functions: lucas_lehmer, mersenne, perfect_number, is_perfect,\n"
         "           rsa_keygen, rsa_encrypt, rsa_decrypt, rsa_crack,\n"
         "           dh_keygen, dh_derive, dh_crack, jacobi_symbol, solovay_strassen,\n"
-        "           discrete_log (dlog), mobius, sigma, tau, factorize, is_prime, ..."
+        "           discrete_log (dlog), mobius, sigma, tau, factorize, is_prime,\n"
+        "           factordb_lookup, factordb_submit, factordb_stats, factordb_recent, ..."
     )
     print(banner)
     namespace = {
@@ -2789,6 +2790,12 @@ def cmd_repl() -> None:
         "qs": qs_factor,
         "squfof_factor": squfof_factor,
         "squfof": squfof_factor,
+        "factordb_lookup": factordb_lookup,
+        "factordb_submit": factordb_submit,
+        "factordb_stats": factordb_stats,
+        "factordb_recent": factordb_recent,
+        "format_factordb_lookup": format_factordb_lookup,
+        "format_factordb_tree": format_factordb_tree,
     }
     code.interact(banner="", local=namespace, exitmsg="")
 
@@ -2976,6 +2983,48 @@ def format_factordb_recent(entries: list) -> str:
     return "\n".join(lines)
 
 
+def _add_factordb_loop_args(subparser: argparse.ArgumentParser) -> None:
+    """Attach optional --factordb pre-lookup and --submit post-discovery flags."""
+    subparser.add_argument("--factordb", action="store_true", help="Check FactorDB before factoring locally")
+    subparser.add_argument("--submit", action="store_true", help="Submit discovered factor(s) to FactorDB")
+    subparser.add_argument("--api-url", type=str, default=None, help="Override FactorDB API base URL")
+    subparser.add_argument("--user", type=str, default=None, help="Basic auth username (or set FOXMATH_FACTORDB_USER)")
+    subparser.add_argument("--password", type=str, default=None, help="Basic auth password (or set FOXMATH_FACTORDB_PASS)")
+    subparser.add_argument("--timeout", type=float, default=10.0, help="FactorDB HTTP timeout in seconds (default: 10)")
+
+
+def _try_factordb_preflight(n: int, args) -> dict | None:
+    """Return a resolved FactorDB record when --factordb hits P, PRP, FF, or U."""
+    if not getattr(args, "factordb", False) or n < 1:
+        return None
+    try:
+        data = factordb_lookup(n, api_url=args.api_url, timeout=args.timeout)
+    except Exception as exc:
+        print(f"Note: FactorDB lookup skipped ({exc})", file=sys.stderr)
+        return None
+    if data.get("status") in ("P", "PRP", "FF", "U"):
+        return data
+    return None
+
+
+def _try_factordb_submit(n: int, factors: list[int], method: str, args) -> dict | None:
+    """Submit non-trivial discovered factors to FactorDB when --submit is set."""
+    if not getattr(args, "submit", False):
+        return None
+    proper = [f for f in factors if 1 < f < n]
+    if not proper:
+        return None
+    auth = (args.user, args.password) if (args.user is not None and args.password is not None) else None
+    return factordb_submit(
+        n,
+        proper,
+        method=method,
+        api_url=args.api_url,
+        auth=auth,
+        timeout=args.timeout,
+    )
+
+
 def get_command():
     """Support symlinks: foxmath-legendre, foxmath-pi, etc."""
     name = Path(sys.argv[0]).stem.lower()
@@ -3044,6 +3093,7 @@ def main():
 
     factor_cmd = subparsers.add_parser("factor", help="Prime factorization into prime powers")
     factor_cmd.add_argument("n", type=int, help="Positive integer to factor (n >= 1)")
+    _add_factordb_loop_args(factor_cmd)
 
     # Fermat difference of squares
     fermat_cmd = subparsers.add_parser("fermat", help="Fermat's difference of squares factorization")
@@ -3203,6 +3253,7 @@ def main():
     pm1_cmd.add_argument("--b1", type=int, default=1000, help="Stage 1 smoothness bound (default: 1000)")
     pm1_cmd.add_argument("--b2", type=int, default=None, help="Stage 2 smoothness bound (default: b1 * 10)")
     pm1_cmd.add_argument("-a", "--base", type=int, default=2, help="Base a (default: 2)")
+    _add_factordb_loop_args(pm1_cmd)
 
     # Lenstra's ECM
     ecm_cmd = subparsers.add_parser("ecm", help="Lenstra's elliptic curve factorization (ECM)")
@@ -3211,23 +3262,27 @@ def main():
     ecm_cmd.add_argument("--b2", type=int, default=None, help="Stage 2 smoothness bound (default: b1 * 10)")
     ecm_cmd.add_argument("--curves", type=int, default=20, help="Maximum curves to test (default: 20)")
     ecm_cmd.add_argument("--seed", type=int, default=42, help="Random seed for reproducible curve generation (default: 42)")
+    _add_factordb_loop_args(ecm_cmd)
 
     # Dixon's random squares
     dixon_cmd = subparsers.add_parser("dixon", help="Dixon's random squares integer factorization")
     dixon_cmd.add_argument("n", type=int, help="Integer to factor (n >= 2)")
     dixon_cmd.add_argument("--b", type=int, default=50, help="Factor base smoothness bound (default: 50)")
     dixon_cmd.add_argument("--max-steps", type=int, default=50000, help="Maximum search steps (default: 50000)")
+    _add_factordb_loop_args(dixon_cmd)
 
     # Quadratic Sieve
     qs_cmd = subparsers.add_parser("qs", help="Quadratic Sieve (QS) integer factorization")
     qs_cmd.add_argument("n", type=int, help="Integer to factor (n >= 2)")
     qs_cmd.add_argument("--b", type=int, default=60, help="Factor base smoothness bound (default: 60)")
     qs_cmd.add_argument("--m", type=int, default=3000, help="Sieve radius M defining [-M, M] (default: 3000)")
+    _add_factordb_loop_args(qs_cmd)
 
     # Shanks's SQUFOF
     squfof_cmd = subparsers.add_parser("squfof", help="Shanks's square forms integer factorization (SQUFOF)")
     squfof_cmd.add_argument("n", type=int, help="Integer to factor (n >= 2)")
     squfof_cmd.add_argument("--max-steps", type=int, default=50000, help="Maximum reduction steps per multiplier (default: 50000)")
+    _add_factordb_loop_args(squfof_cmd)
 
     # Interactive REPL
     subparsers.add_parser("repl", help="Interactive FoxMath REPL")
@@ -3298,35 +3353,47 @@ def main():
                     print(f"{args.n} is {verdict}")
 
         elif cmd == "factor" or args.command == "factor":
-            if not json_output and args.n > 1:
-                rem, _ = _strip_small_primes(args.n)
-                if rem.bit_length() >= 75 and not is_prime(rem):
-                    print(
-                        f"Factoring {len(str(rem))}-digit ({rem.bit_length()}-bit) composite; this may take a while...",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-            factors = factorize(args.n)
-            is_p = is_prime(args.n)
-            expr = format_factorization(factors)
-            prime_factors = [p for p, _ in factors]
-            factors_dict = [{"prime": p, "power": power} for p, power in factors]
-            result.update({
-                "command": "factor",
-                "n": args.n,
-                "factors": factors_dict,
-                "prime_factors": prime_factors,
-                "expression": expr,
-                "is_prime": is_p,
-            })
-            if not json_output:
-                if is_p:
-                    qualifier = "probably " if args.n >= _MR_EXACT_BOUND else ""
-                    print(f"{args.n} is {qualifier}prime")
-                elif args.n == 1:
-                    print("1 has no prime factors")
-                else:
-                    print(f"{args.n} = {expr}")
+            preflight = _try_factordb_preflight(args.n, args)
+            if preflight is not None:
+                result.update({"command": "factor", "factordb_hit": True, **preflight})
+                if not json_output:
+                    print(format_factordb_lookup(preflight))
+            else:
+                if not json_output and args.n > 1:
+                    rem, _ = _strip_small_primes(args.n)
+                    if rem.bit_length() >= 75 and not is_prime(rem):
+                        print(
+                            f"Factoring {len(str(rem))}-digit ({rem.bit_length()}-bit) composite; this may take a while...",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                factors = factorize(args.n)
+                is_p = is_prime(args.n)
+                expr = format_factorization(factors)
+                prime_factors = [p for p, _ in factors]
+                factors_dict = [{"prime": p, "power": power} for p, power in factors]
+                submitted = _try_factordb_submit(args.n, prime_factors, "foxmath_factor", args)
+                result.update({
+                    "command": "factor",
+                    "n": args.n,
+                    "factors": factors_dict,
+                    "prime_factors": prime_factors,
+                    "expression": expr,
+                    "is_prime": is_p,
+                })
+                if submitted is not None:
+                    result["factordb_submitted"] = True
+                    result["factordb"] = submitted
+                if not json_output:
+                    if is_p:
+                        qualifier = "probably " if args.n >= _MR_EXACT_BOUND else ""
+                        print(f"{args.n} is {qualifier}prime")
+                    elif args.n == 1:
+                        print("1 has no prime factors")
+                    else:
+                        print(f"{args.n} = {expr}")
+                    if submitted is not None:
+                        print(f"Submitted to FactorDB: Status={submitted.get('status')}")
 
         elif cmd == "fermat" or args.command == "fermat":
             raw_input = args.n if args.n is not None else args.mod
@@ -3735,85 +3802,145 @@ def main():
                         print(f"{args.n} is not a perfect number")
 
         elif cmd == "pm1" or args.command == "pm1":
-            res = pollard_pm1(args.n, b1=args.b1, b2=args.b2, a=args.base)
-            result.update({"command": "pm1", **res})
-            if not json_output:
-                if res["success"]:
-                    print(f"Factor found: p = {res['factor']}")
-                    print(f"Cofactor:     q = {res['cofactor']}")
-                    print(f"Stage:        {res['stage']}")
-                    print(f"Bounds:       B1 = {res['b1']}, B2 = {res['b2']}")
-                    print(f"p - 1:        {res['p_minus_1']} = {res['p_minus_1_expression']}")
-                    print(f"Steps:        {res['steps']}")
-                    print(f"Time:         {res['elapsed_us']} µs")
-                else:
-                    print(res["message"])
+            preflight = _try_factordb_preflight(args.n, args)
+            if preflight is not None:
+                result.update({"command": "pm1", "factordb_hit": True, **preflight})
+                if not json_output:
+                    print(format_factordb_lookup(preflight))
+            else:
+                res = pollard_pm1(args.n, b1=args.b1, b2=args.b2, a=args.base)
+                submitted = _try_factordb_submit(args.n, [res["factor"]] if res.get("success") else [], "pm1", args)
+                result.update({"command": "pm1", **res})
+                if submitted is not None:
+                    result["factordb_submitted"] = True
+                    result["factordb"] = submitted
+                if not json_output:
+                    if res["success"]:
+                        print(f"Factor found: p = {res['factor']}")
+                        print(f"Cofactor:     q = {res['cofactor']}")
+                        print(f"Stage:        {res['stage']}")
+                        print(f"Bounds:       B1 = {res['b1']}, B2 = {res['b2']}")
+                        print(f"p - 1:        {res['p_minus_1']} = {res['p_minus_1_expression']}")
+                        print(f"Steps:        {res['steps']}")
+                        print(f"Time:         {res['elapsed_us']} µs")
+                        if submitted is not None:
+                            print(f"Submitted to FactorDB: Status={submitted.get('status')}")
+                    else:
+                        print(res["message"])
 
         elif cmd == "ecm" or args.command == "ecm":
-            res = lenstra_ecm(args.n, b1=args.b1, b2=args.b2, max_curves=args.curves, seed=args.seed)
-            result.update({"command": "ecm", **res})
-            if not json_output:
-                if res["success"]:
-                    print(f"Factor found: p = {res['factor']}")
-                    print(f"Cofactor:     q = {res['cofactor']}")
-                    print(f"Curve index:  {res['curve_index']} (of {res['curves_tested']} tested)")
-                    print(f"Stage:        {res['stage']}")
-                    print(f"Bounds:       B1 = {res['b1']}, B2 = {res['b2']}")
-                    if res["a"] is not None:
-                        print(f"Curve params: a = {res['a']}, b = {res['b']}")
-                    print(f"Steps:        {res['steps']}")
-                    print(f"Time:         {res['elapsed_us']} µs")
-                else:
-                    print(res["message"])
+            preflight = _try_factordb_preflight(args.n, args)
+            if preflight is not None:
+                result.update({"command": "ecm", "factordb_hit": True, **preflight})
+                if not json_output:
+                    print(format_factordb_lookup(preflight))
+            else:
+                res = lenstra_ecm(args.n, b1=args.b1, b2=args.b2, max_curves=args.curves, seed=args.seed)
+                submitted = _try_factordb_submit(args.n, [res["factor"]] if res.get("success") else [], "ecm", args)
+                result.update({"command": "ecm", **res})
+                if submitted is not None:
+                    result["factordb_submitted"] = True
+                    result["factordb"] = submitted
+                if not json_output:
+                    if res["success"]:
+                        print(f"Factor found: p = {res['factor']}")
+                        print(f"Cofactor:     q = {res['cofactor']}")
+                        print(f"Curve index:  {res['curve_index']} (of {res['curves_tested']} tested)")
+                        print(f"Stage:        {res['stage']}")
+                        print(f"Bounds:       B1 = {res['b1']}, B2 = {res['b2']}")
+                        if res["a"] is not None:
+                            print(f"Curve params: a = {res['a']}, b = {res['b']}")
+                        print(f"Steps:        {res['steps']}")
+                        print(f"Time:         {res['elapsed_us']} µs")
+                        if submitted is not None:
+                            print(f"Submitted to FactorDB: Status={submitted.get('status')}")
+                    else:
+                        print(res["message"])
 
         elif cmd == "dixon" or args.command == "dixon":
-            res = dixon_factor(args.n, b=args.b, max_steps=args.max_steps)
-            result.update({"command": "dixon", **res})
-            if not json_output:
-                if res["success"]:
-                    print(f"Factor found: p = {res['factor']}")
-                    print(f"Cofactor:     q = {res['cofactor']}")
-                    print(f"Bound B:      {res['b']} (Factor base size: {res['factor_base_size']})")
-                    print(f"Relations:    {res['relations_found']} of {res['relations_needed']} needed")
-                    if res["congruence"] is not None:
-                        print(f"Congruence:   {res['congruence']}")
-                    print(f"Steps:        {res['steps']}")
-                    print(f"Time:         {res['elapsed_us']} µs")
-                else:
-                    print(res["message"])
+            preflight = _try_factordb_preflight(args.n, args)
+            if preflight is not None:
+                result.update({"command": "dixon", "factordb_hit": True, **preflight})
+                if not json_output:
+                    print(format_factordb_lookup(preflight))
+            else:
+                res = dixon_factor(args.n, b=args.b, max_steps=args.max_steps)
+                submitted = _try_factordb_submit(args.n, [res["factor"]] if res.get("success") else [], "dixon", args)
+                result.update({"command": "dixon", **res})
+                if submitted is not None:
+                    result["factordb_submitted"] = True
+                    result["factordb"] = submitted
+                if not json_output:
+                    if res["success"]:
+                        print(f"Factor found: p = {res['factor']}")
+                        print(f"Cofactor:     q = {res['cofactor']}")
+                        print(f"Bound B:      {res['b']} (Factor base size: {res['factor_base_size']})")
+                        print(f"Relations:    {res['relations_found']} of {res['relations_needed']} needed")
+                        if res["congruence"] is not None:
+                            print(f"Congruence:   {res['congruence']}")
+                        print(f"Steps:        {res['steps']}")
+                        print(f"Time:         {res['elapsed_us']} µs")
+                        if submitted is not None:
+                            print(f"Submitted to FactorDB: Status={submitted.get('status')}")
+                    else:
+                        print(res["message"])
 
         elif cmd == "qs" or args.command == "qs":
-            res = qs_factor(args.n, b=args.b, m=args.m)
-            result.update({"command": "qs", **res})
-            if not json_output:
-                if res["success"]:
-                    print(f"Factor found: p = {res['factor']}")
-                    print(f"Cofactor:     q = {res['cofactor']}")
-                    print(f"Bound B:      {res['b']} (Factor base size: {res['factor_base_size']})")
-                    print(f"Radius M:     {res['m']}")
-                    print(f"Relations:    {res['relations_found']} of {res['relations_needed']} needed")
-                    if res["congruence"] is not None:
-                        print(f"Congruence:   {res['congruence']}")
-                    print(f"Candidates:   {res['candidates_checked']} sieve candidates checked")
-                    print(f"Time:         {res['elapsed_us']} µs")
-                else:
-                    print(res["message"])
+            preflight = _try_factordb_preflight(args.n, args)
+            if preflight is not None:
+                result.update({"command": "qs", "factordb_hit": True, **preflight})
+                if not json_output:
+                    print(format_factordb_lookup(preflight))
+            else:
+                res = qs_factor(args.n, b=args.b, m=args.m)
+                submitted = _try_factordb_submit(args.n, [res["factor"]] if res.get("success") else [], "qs", args)
+                result.update({"command": "qs", **res})
+                if submitted is not None:
+                    result["factordb_submitted"] = True
+                    result["factordb"] = submitted
+                if not json_output:
+                    if res["success"]:
+                        print(f"Factor found: p = {res['factor']}")
+                        print(f"Cofactor:     q = {res['cofactor']}")
+                        print(f"Bound B:      {res['b']} (Factor base size: {res['factor_base_size']})")
+                        print(f"Radius M:     {res['m']}")
+                        print(f"Relations:    {res['relations_found']} of {res['relations_needed']} needed")
+                        if res["congruence"] is not None:
+                            print(f"Congruence:   {res['congruence']}")
+                        print(f"Candidates:   {res['candidates_checked']} sieve candidates checked")
+                        print(f"Time:         {res['elapsed_us']} µs")
+                        if submitted is not None:
+                            print(f"Submitted to FactorDB: Status={submitted.get('status')}")
+                    else:
+                        print(res["message"])
 
         elif cmd == "squfof" or args.command == "squfof":
-            res = squfof_factor(args.n, max_steps=args.max_steps)
-            result.update({"command": "squfof", **res})
-            if not json_output:
-                if res["success"]:
-                    print(f"Factor found: p = {res['factor']}")
-                    print(f"Cofactor:     q = {res['cofactor']}")
-                    print(f"Multiplier:   k = {res['multiplier']}")
-                    print(f"Cycle 1:      {res['cycle1_steps']} steps")
-                    print(f"Cycle 2:      {res['cycle2_steps']} steps")
-                    if res["square_q"] is not None:
-                        print(f"Square Q:     {res['square_q']} (sqrt = {res['sqrt_q']})")
-                    print(f"Time:         {res['elapsed_us']} µs")
-                else:
-                    print(res["message"])
+            preflight = _try_factordb_preflight(args.n, args)
+            if preflight is not None:
+                result.update({"command": "squfof", "factordb_hit": True, **preflight})
+                if not json_output:
+                    print(format_factordb_lookup(preflight))
+            else:
+                res = squfof_factor(args.n, max_steps=args.max_steps)
+                submitted = _try_factordb_submit(args.n, [res["factor"]] if res.get("success") else [], "squfof", args)
+                result.update({"command": "squfof", **res})
+                if submitted is not None:
+                    result["factordb_submitted"] = True
+                    result["factordb"] = submitted
+                if not json_output:
+                    if res["success"]:
+                        print(f"Factor found: p = {res['factor']}")
+                        print(f"Cofactor:     q = {res['cofactor']}")
+                        print(f"Multiplier:   k = {res['multiplier']}")
+                        print(f"Cycle 1:      {res['cycle1_steps']} steps")
+                        print(f"Cycle 2:      {res['cycle2_steps']} steps")
+                        if res["square_q"] is not None:
+                            print(f"Square Q:     {res['square_q']} (sqrt = {res['sqrt_q']})")
+                        print(f"Time:         {res['elapsed_us']} µs")
+                        if submitted is not None:
+                            print(f"Submitted to FactorDB: Status={submitted.get('status')}")
+                    else:
+                        print(res["message"])
 
         elif cmd == "repl" or args.command == "repl":
             cmd_repl()

@@ -41,13 +41,14 @@ Built with curiosity — for students, tinkerers, and crypto/math enthusiasts.
 - Continued fraction expansion and convergents
 - Challenge/quiz mode — practice problems with scoring, or a
   worksheet mode for self-study (Legendre, Jacobi, CRT, SqrtMod, Factor, Totient, DLog, RSA, DH, Mersenne, Perfect, PM1, ECM, Dixon, QS, SQUFOF)
-- Symlink-friendly (foxmath-qs, foxmath-squfof, foxmath-dixon, foxmath-ecm, foxmath-pm1, foxmath-mersenne, foxmath-perfect, foxmath-fermat, foxmath-rsa, foxmath-dh,
+- Symlink-friendly (foxmath-lookup, foxmath-submit, foxmath-stats, foxmath-recent, foxmath-qs, foxmath-squfof, foxmath-dixon, foxmath-ecm, foxmath-pm1, foxmath-mersenne, foxmath-perfect, foxmath-fermat, foxmath-rsa, foxmath-dh,
   foxmath-legendre, foxmath-jacobi, foxmath-solovay, foxmath-repl,
   foxmath-sqrtmod, foxmath-isprime, foxmath-factor, foxmath-totient,
   foxmath-order, foxmath-dlog, foxmath-mobius, foxmath-sigma,
   foxmath-tau, foxmath-egcd, foxmath-modinv, foxmath-pi,
   foxmath-ecadd, foxmath-ecmul, foxmath-crt, foxmath-cf,
   foxmath-challenge)
+- FactorDB knowledge layer integration (`lookup [--tree]`, `submit`, `stats`, `recent`, plus `--factordb` / `--submit` on factoring commands)
 - JSON output mode
 
 ## Installation
@@ -68,7 +69,7 @@ Check which version you have installed:
 foxmath --version
 ```
 ```
-foxmath 0.20.5
+foxmath 0.21.0
 ```
 
 ## Usage Examples
@@ -511,6 +512,29 @@ foxmath pi --terms 100 --json
   "approx": "3.1415926535897932384626433832795028841971693993752"
 }
 ```
+
+## FactorDB Integration
+
+Query the persistent `crypto-lab` FactorDB knowledge layer directly from the CLI or Python:
+
+```bash
+# Look up an integer and display its ASCII factor tree
+foxmath lookup 1000036000099 --tree
+
+# Aggregate database stats and recently updated records
+foxmath stats
+foxmath recent --limit 10
+
+# Submit newly discovered factors (HTTP Basic Auth)
+foxmath submit 8051 83 --method fermat --user <user> --password <pass>
+
+# Close the loop on factoring commands: check FactorDB first and/or submit discoveries
+foxmath squfof 84923 --factordb --submit
+```
+
+Environment variables:
+- `FOXMATH_FACTORDB_URL` — override the default endpoint (`https://abhrankan.duckdns.org/crypto-api/v1/factordb`)
+- `FOXMATH_FACTORDB_USER` / `FOXMATH_FACTORDB_PASS` — Basic auth credentials for `submit` / `--submit`
 
 ## Why FoxMath?
 Because math and cryptography are more fun when you can play with them instantly in the terminal — with the same reliability as [FoxPipe](https://github.com/foxhackerzdevs/FoxPipe) and [fox-vault](https://github.com/foxhackerzdevs/fox-vault).

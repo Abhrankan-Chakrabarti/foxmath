@@ -1408,6 +1408,53 @@ class TestFactorDbCLI(unittest.TestCase):
         self.assertIn("FF", out_recent)
         self.assertIn("1000036000099", out_recent)
 
+    def test_factoring_factordb_preflight_and_submit(self):
+        import json as _json
+
+        # --factordb preflight hit on factor skips local factoring and returns FactorDB record
+        code_hit, out_hit, err_hit = run(
+            "factor", "1000036000099", "--factordb", "--api-url", self.base_url, "--json"
+        )
+        self.assertEqual(code_hit, 0, err_hit)
+        parsed_hit = _json.loads(out_hit)
+        self.assertTrue(parsed_hit["factordb_hit"])
+        self.assertEqual(parsed_hit["status"], "FF")
+
+        # --submit on squfof sends newly discovered factor to FactorDB
+        code_sub, out_sub, err_sub = run(
+            "squfof", "8051", "--submit",
+            "--api-url", self.base_url,
+            "--user", "user",
+            "--password", "pass",
+            "--json",
+        )
+        self.assertEqual(code_sub, 0, err_sub)
+        parsed_sub = _json.loads(out_sub)
+        self.assertTrue(parsed_sub["success"])
+        self.assertTrue(parsed_sub["factordb_submitted"])
+        self.assertEqual(parsed_sub["factordb"]["status"], "FF")
+
+    def test_factordb_validation_and_http_errors(self):
+        sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
+        from foxmath import factordb_lookup, factordb_submit
+
+        with self.assertRaises(ValueError):
+            factordb_lookup("0", api_url=self.base_url)
+        with self.assertRaises(ValueError):
+            factordb_lookup("abc", api_url=self.base_url)
+        with self.assertRaises(ValueError):
+            factordb_submit("8051", [], api_url=self.base_url)
+
+        code_bad, _, err_bad = run("lookup", "0", "--api-url", self.base_url)
+        self.assertEqual(code_bad, 1)
+        self.assertIn("positive decimal integer", err_bad)
+
+    def test_repl_banner_lists_factordb_helpers(self):
+        code, out, err = run("repl", stdin_input="print('factordb_lookup' in globals())\n")
+        self.assertEqual(code, 0, err)
+        self.assertIn("factordb_lookup", out)
+        self.assertIn("True", out)
+
 
 if __name__ == "__main__":
     unittest.main()
