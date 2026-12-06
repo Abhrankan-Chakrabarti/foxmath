@@ -114,7 +114,22 @@ def _factor_recursive(n: int, rng: random.Random, factors: list) -> None:
     if is_prime(n):
         factors.append(n)
         return
-    d = _pollard_brent(n, rng)
+    d = None
+    bits = n.bit_length()
+    if bits >= 52 and n % 2 != 0:
+        sq = squfof_factor(n, max_steps=50000)
+        if sq.get("success"):
+            d = sq["factor"]
+        if d is None:
+            pm = pollard_pm1(n, b1=500, b2=5000)
+            if pm.get("success"):
+                d = pm["factor"]
+        if d is None and bits >= 64:
+            ec = lenstra_ecm(n, b1=500, b2=5000, max_curves=8, seed=42)
+            if ec.get("success"):
+                d = ec["factor"]
+    if d is None or d <= 1 or d >= n:
+        d = _pollard_brent(n, rng)
     _factor_recursive(d, rng, factors)
     _factor_recursive(n // d, rng, factors)
 
@@ -1672,8 +1687,42 @@ def is_primitive_root(a: int, m: int) -> bool:
 _BSGS_MAX_TABLE = 1 << 23
 
 
+def _bsgs_order(g: int, h: int, p: int, order: int) -> int:
+    """Solve g^x ≡ h (mod p) given exact group order of g."""
+    if h % p == 1:
+        return 0
+    m = isqrt(order)
+    if m * m < order:
+        m += 1
+    if m > _BSGS_MAX_TABLE:
+        raise ValueError(
+            f"Group too large for baby-step giant-step: its order is about 2^{order.bit_length()}, "
+            f"which needs a table of about 2^{m.bit_length()} entries "
+            f"(limit 2^{_BSGS_MAX_TABLE.bit_length() - 1}, roughly 1 GB of memory). "
+            "This solver is meant for teaching-size groups."
+        )
+
+    table = {}
+    cur = 1
+    for j in range(m):
+        if cur not in table:
+            table[cur] = j
+        cur = (cur * g) % p
+
+    factor = pow(g, -m, p)
+    gamma = h % p
+    for i in range((order + m - 1) // m + 1):
+        if gamma in table:
+            ans = i * m + table[gamma]
+            if ans < order:
+                return ans
+        gamma = (gamma * factor) % p
+
+    raise ValueError(f"No discrete logarithm exists for {g}^x ≡ {h} (mod {p})")
+
+
 def discrete_log(g: int, h: int, p: int) -> int:
-    """Solve the discrete logarithm problem g^x ≡ h (mod p) using Baby-step Giant-step.
+    """Solve the discrete logarithm problem g^x ≡ h (mod p) via Pohlig-Hellman + BSGS.
 
     Returns the smallest integer x >= 0 such that pow(g, x, p) == h % p.
     Raises ValueError if p <= 1, if gcd(g, p) != 1, or if no solution exists.
@@ -1694,36 +1743,33 @@ def discrete_log(g: int, h: int, p: int) -> int:
         raise ValueError(f"Base {g} and modulus {p} must be coprime (gcd = {d})")
 
     order = multiplicative_order(g, p)
-    m = isqrt(order)
-    if m * m < order:
-        m += 1
-    if m > _BSGS_MAX_TABLE:
-        raise ValueError(
-            f"Group too large for baby-step giant-step: its order is about 2^{order.bit_length()}, "
-            f"which needs a table of about 2^{m.bit_length()} entries "
-            f"(limit 2^{_BSGS_MAX_TABLE.bit_length() - 1}, roughly 1 GB of memory). "
-            "This solver is meant for teaching-size groups."
-        )
+    order_factors = factorize(order)
 
-    # Baby steps: compute g^j mod p for j in [0, m - 1]
-    table = {}
-    cur = 1
-    for j in range(m):
-        if cur not in table:
-            table[cur] = j
-        cur = (cur * g) % p
+    # Prime order: single BSGS pass
+    if len(order_factors) == 1 and order_factors[0][1] == 1:
+        return _bsgs_order(g, h, p, order)
 
-    # Giant steps: factor = g^(-m) mod p
-    factor = pow(g, -m, p)
-    gamma = h
-    for i in range((order + m - 1) // m + 1):
-        if gamma in table:
-            ans = i * m + table[gamma]
-            if ans < order:
-                return ans
-        gamma = (gamma * factor) % p
+    # Pohlig-Hellman decomposition over prime-power factors of order
+    rems = []
+    mods = []
+    g_inv = pow(g, -1, p)
+    for q, exp in order_factors:
+        g_q = pow(g, order // q, p)
+        x_i = 0
+        q_pow = 1
+        for _ in range(exp):
+            h_j = pow((h * pow(g_inv, x_i, p)) % p, order // (q_pow * q), p)
+            d_j = _bsgs_order(g_q, h_j, p, q)
+            x_i += d_j * q_pow
+            q_pow *= q
+        rems.append(x_i)
+        mods.append(q ** exp)
 
-    raise ValueError(f"No discrete logarithm exists for {g}^x ≡ {h} (mod {p})")
+    x, _ = crt_solve(rems, mods)
+    x %= order
+    if pow(g, x, p) != h:
+        raise ValueError(f"No discrete logarithm exists for {g}^x ≡ {h} (mod {p})")
+    return x
 
 def mobius(n: int) -> int:
     """Möbius function mu(n). Returns (-1)^k for square-free n with k prime factors, 0 otherwise."""
@@ -2306,12 +2352,102 @@ def rsa_decrypt(c: int, d: int, n: int, p: int = None, q: int = None) -> int:
 
     return pow(c, d, n)
 
-def rsa_crack(n: int, e: int, c: int = None, method: str = "auto") -> dict:
-    """Recover RSA private key (d) by factoring n, and decrypt c if given.
+def wiener_attack(n: int, e: int) -> tuple | None:
+    """Recover (p, q, d) via Wiener's continued-fraction attack when d is small (d < n^(1/4)/3).
 
-    method: 'auto' (tries Fermat up to 10k steps, then Pollard's rho),
-            'fermat' (uses Fermat's difference of squares), or
-            'pollard' (uses Pollard's rho & trial division).
+    Returns (p, q, d) if successful, else None.
+    """
+    if not isinstance(n, int) or not isinstance(e, int):
+        raise TypeError("n and e must be integers")
+    if n <= 1 or e < 1:
+        return None
+    cf = continued_fraction(e, n)
+    for k, d in cf_convergents(cf):
+        if k <= 0 or d <= 0 or d % 2 == 0:
+            continue
+        if (e * d - 1) % k != 0:
+            continue
+        phi = (e * d - 1) // k
+        s = n - phi + 1
+        disc = s * s - 4 * n
+        if disc < 0:
+            continue
+        root = isqrt(disc)
+        if root * root != disc or (s + root) % 2 != 0:
+            continue
+        p = (s + root) // 2
+        q = (s - root) // 2
+        if p > 1 and q > 1 and p * q == n:
+            return (max(p, q), min(p, q), d)
+    return None
+
+
+def ecdlp(
+    qx: int,
+    qy: int,
+    gx: int = None,
+    gy: int = None,
+    a: int = None,
+    b: int = None,
+    p: int = None,
+    curve: str = None,
+    max_k: int = None,
+) -> int:
+    """Solve elliptic-curve discrete logarithm Q = k·G over F_p via Baby-step Giant-step.
+
+    Returns the smallest k >= 0 such that k·G = (qx, qy).
+    """
+    if curve is not None:
+        if curve not in CURVES:
+            raise ValueError(f"Unknown curve '{curve}'; choose from {sorted(CURVES.keys())}")
+        preset = CURVES[curve]
+        a = preset["a"] if a is None else a
+        b = preset["b"] if b is None else b
+        p = preset["p"] if p is None else p
+        if gx is None or gy is None:
+            gx, gy = preset["gx"], preset["gy"]
+    if a is None or p is None or gx is None or gy is None:
+        raise ValueError("Provide --curve NAME or explicit gx, gy, a, and p")
+    if p <= 2 or not is_prime(p):
+        raise ValueError("Curve prime p must be an odd prime > 2")
+    if b is not None:
+        if not is_on_curve(gx, gy, a, b, p):
+            raise ValueError(f"Generator ({gx}, {gy}) is not on curve")
+        if not is_on_curve(qx, qy, a, b, p):
+            raise ValueError(f"Target point ({qx}, {qy}) is not on curve")
+
+    bound = max_k if max_k is not None else (p + 1 + 2 * isqrt(p))
+    if bound < 1:
+        raise ValueError("max_k must be >= 1")
+    m = isqrt(bound) + 1
+    if m > _BSGS_MAX_TABLE:
+        raise ValueError(f"ECDLP search bound {bound} exceeds BSGS table limit")
+
+    table = {None: 0}
+    cur = None
+    for j in range(1, m):
+        cur = (gx % p, gy % p) if cur is None else ec_point_add(cur[0], cur[1], gx, gy, a, p)
+        if cur not in table:
+            table[cur] = j
+
+    m_g = ec_mul(m, gx, gy, a, p)
+    neg_mg = None if m_g is None else (m_g[0], (-m_g[1]) % p)
+    gamma = (qx % p, qy % p)
+    for i in range((bound + m - 1) // m + 1):
+        if gamma in table:
+            k = i * m + table[gamma]
+            if k <= bound:
+                return k
+        if neg_mg is not None:
+            gamma = ec_point_add(gamma[0], gamma[1], neg_mg[0], neg_mg[1], a, p)
+    raise ValueError(f"No scalar k <= {bound} found for ({qx}, {qy})")
+
+
+def rsa_crack(n: int, e: int, c: int = None, method: str = "auto") -> dict:
+    """Recover RSA private key (d) by attacking/factoring n, and decrypt c if given.
+
+    method: 'auto' (Wiener -> Fermat <=10k -> factorize cascade),
+            'wiener', 'fermat', 'pollard', 'pm1', 'ecm', 'squfof', or 'qs'.
     """
     if not isinstance(n, int) or not isinstance(e, int):
         raise TypeError("n and e must be integers")
@@ -2319,8 +2455,9 @@ def rsa_crack(n: int, e: int, c: int = None, method: str = "auto") -> dict:
         raise ValueError("Modulus n must be greater than 1")
     if e < 1:
         raise ValueError("Exponent e must be >= 1")
-    if method not in ("auto", "pollard", "fermat"):
-        raise ValueError(f"Unknown factorization method '{method}'; choose 'auto', 'pollard', or 'fermat'")
+    valid_methods = ("auto", "wiener", "pollard", "fermat", "pm1", "ecm", "squfof", "qs")
+    if method not in valid_methods:
+        raise ValueError(f"Unknown factorization method '{method}'; choose from {', '.join(valid_methods)}")
     if c is not None:
         if not isinstance(c, int):
             raise TypeError("c must be an integer")
@@ -2330,7 +2467,15 @@ def rsa_crack(n: int, e: int, c: int = None, method: str = "auto") -> dict:
     p = q = None
     used_method = method
 
-    if method in ("auto", "fermat"):
+    if method in ("auto", "wiener"):
+        w_res = wiener_attack(n, e)
+        if w_res is not None:
+            p, q, _ = w_res
+            used_method = "wiener"
+        elif method == "wiener":
+            raise ValueError(f"Wiener attack failed for n={n}, e={e} (d is not small enough)")
+
+    if p is None and method in ("auto", "fermat"):
         max_f_steps = 10000 if method == "auto" else 1000000
         if n % 2 != 0:
             fermat_res = fermat_factor(n, quiet=True)
@@ -2342,6 +2487,22 @@ def rsa_crack(n: int, e: int, c: int = None, method: str = "auto") -> dict:
 
         if method == "fermat" and p is None:
             raise ValueError(f"Fermat factorization failed to factor modulus {n}")
+
+    if p is None and method in ("pm1", "ecm", "squfof", "qs"):
+        engine_map = {
+            "pm1": lambda m: pollard_pm1(m, b1=2000, b2=20000),
+            "ecm": lambda m: lenstra_ecm(m, b1=2000, b2=20000, max_curves=30, seed=42),
+            "squfof": lambda m: squfof_factor(m, max_steps=100000),
+            "qs": lambda m: qs_factor(m, b=120, m=5000),
+        }
+        eng = engine_map[method](n)
+        if not eng.get("success"):
+            raise ValueError(f"{method} failed to factor modulus {n}: {eng.get('message', '')}")
+        fp, fq = eng["factor"], eng["cofactor"]
+        if not is_prime(fp) or not is_prime(fq):
+            raise ValueError(f"Modulus {n} factorized into non-prime parts ({fp}, {fq})")
+        p, q = fp, fq
+        used_method = method
 
     if p is None:
         factors = factorize(n)
@@ -2780,6 +2941,8 @@ def cmd_repl() -> None:
         "dh_keygen": dh_keygen,
         "dh_derive": dh_derive,
         "dh_crack": dh_crack,
+        "wiener_attack": wiener_attack,
+        "ecdlp": ecdlp,
         "pollard_pm1": pollard_pm1,
         "pm1": pollard_pm1,
         "lenstra_ecm": lenstra_ecm,
@@ -3103,6 +3266,7 @@ def main():
     fermat_cmd.add_argument("-p", "--prec", type=int, default=30, help="Digits to show for approximate factors (default: 30)")
     fermat_cmd.add_argument("-i", "--interval", type=int, default=1000000, help="Print interval for progress (default: 1e6)")
     fermat_cmd.add_argument("-s", "--start", type=int, default=0, help="Starting iteration offset (default: 0)")
+    _add_factordb_loop_args(fermat_cmd)
 
     # Pi
     pi_cmd = subparsers.add_parser("pi", help="Euler/Hermann Machin-like π approximation")
@@ -3128,6 +3292,18 @@ def main():
     ecm.add_argument("--y", type=int, help="Point y (defaults to G's y if --curve is given)")
     ecm.add_argument("--a", type=int, help="Curve parameter a (overrides --curve if given)")
     ecm.add_argument("--p", type=int, help="Prime modulus (overrides --curve if given)")
+
+    # Elliptic curve discrete log
+    ecdlp_cmd = subparsers.add_parser("ecdlp", help="Elliptic curve discrete logarithm: find k such that k·G = Q")
+    ecdlp_cmd.add_argument("--curve", choices=sorted(CURVES.keys()), help="Named curve (provides a, b, p, and generator G)")
+    ecdlp_cmd.add_argument("--qx", type=int, required=True, help="Target point x")
+    ecdlp_cmd.add_argument("--qy", type=int, required=True, help="Target point y")
+    ecdlp_cmd.add_argument("--gx", type=int, help="Generator x (defaults to curve G if --curve is given)")
+    ecdlp_cmd.add_argument("--gy", type=int, help="Generator y (defaults to curve G if --curve is given)")
+    ecdlp_cmd.add_argument("--a", type=int, help="Curve parameter a")
+    ecdlp_cmd.add_argument("--b", type=int, help="Curve parameter b")
+    ecdlp_cmd.add_argument("--p", type=int, help="Prime modulus p")
+    ecdlp_cmd.add_argument("--max-k", type=int, default=None, help="Optional upper bound on scalar k")
 
     # Chinese Remainder Theorem
     crt = subparsers.add_parser("crt", help="Solve a system of congruences x = r (mod m)")
@@ -3214,7 +3390,7 @@ def main():
     rsa_crack_cmd.add_argument("e", type=int, help="Public exponent e")
     rsa_crack_cmd.add_argument("c", type=int, nargs="?", default=None, help="Optional ciphertext c to decrypt")
     rsa_crack_cmd.add_argument("--c", dest="opt_c", type=int, default=None, help="Optional ciphertext c to decrypt")
-    rsa_crack_cmd.add_argument("--method", choices=["auto", "pollard", "fermat"], default="auto", help="Factorization attack method (default: auto)")
+    rsa_crack_cmd.add_argument("--method", choices=["auto", "wiener", "pollard", "fermat", "pm1", "ecm", "squfof", "qs"], default="auto", help="Attack / factorization method (default: auto)")
 
     # Diffie-Hellman
     dh_parser = subparsers.add_parser("dh", help="Diffie-Hellman key exchange (keygen, derive, crack)")
@@ -3418,45 +3594,57 @@ def main():
             if args.start < 0:
                 raise ValueError("starting iteration (--start) must be non-negative")
 
-            start_time = time.perf_counter()
-            res = fermat_factor(
-                target_n,
-                quiet=args.quiet,
-                prec=args.prec,
-                print_interval=args.interval,
-                start_iter=args.start,
-            )
-            elapsed = time.perf_counter() - start_time
+            preflight = _try_factordb_preflight(target_n, args)
+            if preflight is not None:
+                result.update({"command": "fermat", "factordb_hit": True, **preflight})
+                if not json_output:
+                    print(format_factordb_lookup(preflight))
+            else:
+                start_time = time.perf_counter()
+                res = fermat_factor(
+                    target_n,
+                    quiet=args.quiet,
+                    prec=args.prec,
+                    print_interval=args.interval,
+                    start_iter=args.start,
+                )
+                elapsed = time.perf_counter() - start_time
 
-            if res is None:
-                if json_output:
-                    result.update({
-                        "command": "fermat",
-                        "n": target_n,
-                        "success": False,
-                        "error": f"Failed to factor {target_n}",
-                    })
-                    print(json.dumps(result, indent=2))
-                else:
-                    print(f"❌ Failed to factor {target_n}.")
-                sys.exit(1)
+                if res is None:
+                    if json_output:
+                        result.update({
+                            "command": "fermat",
+                            "n": target_n,
+                            "success": False,
+                            "error": f"Failed to factor {target_n}",
+                        })
+                        print(json.dumps(result, indent=2))
+                    else:
+                        print(f"❌ Failed to factor {target_n}.")
+                    sys.exit(1)
 
-            p, q, k = res
-            result.update({
-                "command": "fermat",
-                "n": target_n,
-                "p": p,
-                "q": q,
-                "iterations": k,
-                "elapsed_seconds": round(elapsed, 6),
-                "success": True,
-            })
-            if not json_output:
-                print(f"\n✅ Factors of {target_n}:")
-                print(f"p = {p}")
-                print(f"q = {q}")
-                print(f"Iterations = {k}")
-                print(f"⏱️  Execution time: {elapsed:.6f} seconds")
+                p, q, k = res
+                submitted = _try_factordb_submit(target_n, [p, q], "fermat", args)
+                result.update({
+                    "command": "fermat",
+                    "n": target_n,
+                    "p": p,
+                    "q": q,
+                    "iterations": k,
+                    "elapsed_seconds": round(elapsed, 6),
+                    "success": True,
+                })
+                if submitted is not None:
+                    result["factordb_submitted"] = True
+                    result["factordb"] = submitted
+                if not json_output:
+                    print(f"\n✅ Factors of {target_n}:")
+                    print(f"p = {p}")
+                    print(f"q = {q}")
+                    print(f"Iterations = {k}")
+                    print(f"⏱️  Execution time: {elapsed:.6f} seconds")
+                    if submitted is not None:
+                        print(f"Submitted to FactorDB: Status={submitted.get('status')}")
 
         elif cmd == "pi" or args.command == "pi":
             approx = euler_hermann_pi_approx(args.terms)
@@ -3537,6 +3725,22 @@ def main():
                 if not json_output:
                     status = "✓ on curve" if result["result_on_curve"] else "✗ NOT on curve"
                     print(f"  {status}")
+
+        elif cmd == "ecdlp" or args.command == "ecdlp":
+            k = ecdlp(
+                args.qx, args.qy,
+                gx=args.gx, gy=args.gy,
+                a=args.a, b=args.b, p=args.p,
+                curve=args.curve, max_k=args.max_k,
+            )
+            result.update({
+                "command": "ecdlp",
+                "curve": args.curve,
+                "q": [args.qx, args.qy],
+                "k": k,
+            })
+            if not json_output:
+                print(f"k = {k}  (k·G = ({args.qx}, {args.qy}))")
 
         elif cmd == "crt" or args.command == "crt":
             x, m = crt_solve(args.r, args.m)

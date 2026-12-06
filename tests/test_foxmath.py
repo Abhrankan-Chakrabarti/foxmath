@@ -1271,8 +1271,9 @@ class TestReviewRegressions(unittest.TestCase):
 
     def test_discrete_log_refuses_groups_too_big_for_the_table(self):
         from foxmath.foxmath import discrete_log
+        # Safe prime p = 2*q + 1 where q = 281474976711419 exceeds _BSGS_MAX_TABLE^2
         with self.assertRaisesRegex(ValueError, "too large"):
-            discrete_log(3, 5, 2 ** 61 - 1)
+            discrete_log(3, 5, 562949953422839)
 
 
 

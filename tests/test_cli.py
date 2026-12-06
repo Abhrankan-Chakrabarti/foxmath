@@ -1455,6 +1455,98 @@ class TestFactorDbCLI(unittest.TestCase):
         self.assertIn("factordb_lookup", out)
         self.assertIn("True", out)
 
+    def test_fermat_factordb_and_offline_helpers(self):
+        import json as _json
+        sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
+        from foxmath import foxmath as fm
+
+        # fermat --factordb preflight hit
+        code_hit, out_hit, err_hit = run(
+            "fermat", "1000036000099", "--factordb", "--api-url", self.base_url, "--json"
+        )
+        self.assertEqual(code_hit, 0, err_hit)
+        self.assertTrue(_json.loads(out_hit)["factordb_hit"])
+
+        # fermat --submit
+        code_sub, out_sub, err_sub = run(
+            "fermat", "8051", "-q", "--submit",
+            "--api-url", self.base_url, "--user", "user", "--password", "pass", "--json"
+        )
+        self.assertEqual(code_sub, 0, err_sub)
+        self.assertTrue(_json.loads(out_sub)["factordb_submitted"])
+
+        # Offline _resolve_factordb_url and error formatting
+        old_url = os.environ.get("FOXMATH_FACTORDB_URL")
+        try:
+            os.environ["FOXMATH_FACTORDB_URL"] = "https://example.invalid/api/"
+            self.assertEqual(fm._resolve_factordb_url(), "https://example.invalid/api")
+            self.assertEqual(fm._resolve_factordb_url("http://localhost:9/v1/"), "http://localhost:9/v1")
+        finally:
+            if old_url is None:
+                os.environ.pop("FOXMATH_FACTORDB_URL", None)
+            else:
+                os.environ["FOXMATH_FACTORDB_URL"] = old_url
+
+        with self.assertRaises(RuntimeError) as ctx_404:
+            fm._factordb_request("/nonexistent", api_url=self.base_url)
+        self.assertIn("HTTP 404", str(ctx_404.exception))
+
+
+class TestCryptanalysisV0220(unittest.TestCase):
+    def test_wiener_attack_and_rsa_crack_methods(self):
+        import json as _json
+        sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
+        from foxmath import wiener_attack, rsa_crack, mod_inverse
+
+        # Classic 32-bit+ semiprime with tiny d = 5 (< n^(1/4)/3)
+        p, q = 1000000007, 1000000033
+        n = p * q
+        phi = (p - 1) * (q - 1)
+        d = 17
+        e = mod_inverse(d, phi)
+        res_w = wiener_attack(n, e)
+        self.assertEqual(res_w, (q, p, d))
+
+        cracked = rsa_crack(n, e, method="wiener")
+        self.assertEqual(cracked["method"], "wiener")
+        self.assertEqual(cracked["p"], q)
+        self.assertEqual(cracked["q"], p)
+
+        # CLI rsa crack --method wiener & --method squfof
+        code_w, out_w, err_w = run("rsa", "crack", str(n), str(e), "--method", "wiener", "--json")
+        self.assertEqual(code_w, 0, err_w)
+        self.assertEqual(_json.loads(out_w)["method"], "wiener")
+
+        code_sq, out_sq, err_sq = run("rsa", "crack", "8051", "17", "--method", "squfof", "--json")
+        self.assertEqual(code_sq, 0, err_sq)
+        self.assertEqual(_json.loads(out_sq)["method"], "squfof")
+
+    def test_pohlig_hellman_smooth_dlog_and_ecdlp_cli(self):
+        import json as _json
+        sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
+        from foxmath import discrete_log, ec_mul, ecdlp, CURVES
+
+        # Smooth-order prime p = 2 * 3 * 5 * 7 * 11 * 13 * 17 * 19 * 23 * 29 + 1 = 6469693231? No, check prime:
+        # 2 * 3^2 * 5^2 * 7 * 11 * 13 * 17 * 19 + 1 = 145495351 (prime) -> fast smooth Pohlig-Hellman
+        p = 145495351
+        g = 2
+        x_true = 12345678
+        h = pow(g, x_true, p)
+        x_found = discrete_log(g, h, p)
+        self.assertEqual(pow(g, x_found, p), h)
+
+        # Standalone ecdlp library + CLI
+        c = CURVES["toy193"]
+        k_true = 17
+        qx, qy = ec_mul(k_true, c["gx"], c["gy"], c["a"], c["p"])
+        self.assertEqual(ecdlp(qx, qy, curve="toy193"), k_true)
+
+        code_ec, out_ec, err_ec = run(
+            "ecdlp", "--curve", "toy193", "--qx", str(qx), "--qy", str(qy), "--json"
+        )
+        self.assertEqual(code_ec, 0, err_ec)
+        self.assertEqual(_json.loads(out_ec)["k"], k_true)
+
 
 if __name__ == "__main__":
     unittest.main()

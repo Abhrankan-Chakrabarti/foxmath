@@ -69,7 +69,7 @@ Check which version you have installed:
 foxmath --version
 ```
 ```
-foxmath 0.21.0
+foxmath 0.22.0
 ```
 
 ## Usage Examples
@@ -498,7 +498,7 @@ foxmath challenge --topic ecdlp --count 1 --seed 9 --reveal
 ```
 
 Drop `--reveal` to answer interactively instead, with scoring at the end.
-`--topic` accepts `rsa`, `dh`, `pm1`, `ecm`, `dixon`, `qs`, `mersenne`, `perfect`, `legendre`, `jacobi`, `crt`, `ecdlp`, `sqrtmod`, `factor`, `totient`, `dlog`, or `mixed` (default).
+`--topic` accepts `rsa`, `dh`, `pm1`, `ecm`, `dixon`, `qs`, `squfof`, `mersenne`, `perfect`, `legendre`, `jacobi`, `crt`, `ecdlp`, `sqrtmod`, `factor`, `totient`, `dlog`, or `mixed` (default).
 
 ```bash
 # JSON output
