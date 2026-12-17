@@ -41,14 +41,14 @@ Built with curiosity — for students, tinkerers, and crypto/math enthusiasts.
 - Continued fraction expansion and convergents
 - Challenge/quiz mode — practice problems with scoring, or a
   worksheet mode for self-study (Legendre, Jacobi, CRT, SqrtMod, Factor, Totient, DLog, RSA, DH, Mersenne, Perfect, PM1, ECM, Dixon, QS, SQUFOF)
-- Symlink-friendly (foxmath-lookup, foxmath-submit, foxmath-stats, foxmath-recent, foxmath-qs, foxmath-squfof, foxmath-dixon, foxmath-ecm, foxmath-pm1, foxmath-mersenne, foxmath-perfect, foxmath-fermat, foxmath-rsa, foxmath-dh,
+- Symlink-friendly (foxmath-lookup, foxmath-submit, foxmath-stats, foxmath-recent, foxmath-graph, foxmath-qs, foxmath-squfof, foxmath-dixon, foxmath-ecm, foxmath-pm1, foxmath-mersenne, foxmath-perfect, foxmath-fermat, foxmath-rsa, foxmath-dh,
   foxmath-legendre, foxmath-jacobi, foxmath-solovay, foxmath-repl,
   foxmath-sqrtmod, foxmath-isprime, foxmath-factor, foxmath-totient,
   foxmath-order, foxmath-dlog, foxmath-mobius, foxmath-sigma,
   foxmath-tau, foxmath-egcd, foxmath-modinv, foxmath-pi,
   foxmath-ecadd, foxmath-ecmul, foxmath-crt, foxmath-cf,
   foxmath-challenge)
-- FactorDB knowledge layer integration (`lookup [--tree]`, `submit`, `stats`, `recent`, plus `--factordb` / `--submit` on factoring commands)
+- FactorDB knowledge layer & Research Graph integration (`lookup [--tree]`, `submit`, `stats`, `recent`, `graph`, plus `--factordb` / `--submit` on factoring commands)
 - JSON output mode
 
 ## Installation
@@ -69,7 +69,7 @@ Check which version you have installed:
 foxmath --version
 ```
 ```
-foxmath 0.22.1
+foxmath 0.23.0
 ```
 
 ## Usage Examples
@@ -559,6 +559,13 @@ route = factordb_graph_path("track:foundations", "record:RSA-155", level="advanc
 Environment variables:
 - `FOXMATH_FACTORDB_URL` — override the default endpoint (`https://abhrankan.duckdns.org/crypto-api/v1/factordb`)
 - `FOXMATH_FACTORDB_USER` / `FOXMATH_FACTORDB_PASS` — Basic auth credentials for `submit` / `--submit`
+
+## What's New in v0.23.0
+
+- Typed Python client for `crypto-lab` `/v1/factordb/graph` (`factordb_graph`, `factordb_graph_catalog`, `factordb_graph_node`, `factordb_graph_path`, and `format_factordb_graph`)
+- New `foxmath graph` CLI subcommand and `foxmath-graph` entry point supporting catalog, node, and path exploration (`--json` and human-readable views)
+- Structured FactorDB exception hierarchy (`FactorDbBadRequestError`, `FactorDbNotFoundError`, `FactorDbTimeoutError`, `FactorDbConnectionError`, `FactorDbResponseError`) inheriting from `FactorDbError(RuntimeError)`
+- Pure Python standard library (`dependencies = []`) with offline math APIs unchanged
 
 ## Why FoxMath?
 Because math and cryptography are more fun when you can play with them instantly in the terminal — with the same reliability as [FoxPipe](https://github.com/foxhackerzdevs/FoxPipe) and [fox-vault](https://github.com/foxhackerzdevs/fox-vault).
