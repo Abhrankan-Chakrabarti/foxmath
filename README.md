@@ -530,6 +530,30 @@ foxmath submit 8051 83 --method fermat --user <user> --password <pass>
 
 # Close the loop on factoring commands: check FactorDB first and/or submit discoveries
 foxmath squfof 84923 --factordb --submit
+
+# Explore the Research Graph API (`crypto-lab >= 0.32.0 / 0.33.0`)
+foxmath graph --category workbench --level advanced
+foxmath graph --node workbench:gnfs --level advanced
+foxmath graph --from track:foundations --to record:RSA-155 --json
+```
+
+Python Research Graph client (typed responses, pure stdlib, zero impact on offline math functions):
+
+```python
+from foxmath import (
+    FactorDbBadRequestError,
+    FactorDbConnectionError,
+    FactorDbNotFoundError,
+    FactorDbResponseError,
+    FactorDbTimeoutError,
+    factordb_graph_catalog,
+    factordb_graph_node,
+    factordb_graph_path,
+)
+
+catalog = factordb_graph_catalog(category="workbench", level="advanced", limit=10)
+node = factordb_graph_node("workbench:gnfs", level="advanced")
+route = factordb_graph_path("track:foundations", "record:RSA-155", level="advanced")
 ```
 
 Environment variables:

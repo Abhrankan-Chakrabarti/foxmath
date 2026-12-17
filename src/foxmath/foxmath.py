@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+from dataclasses import dataclass
 import os
+import socket
 import sys
 import json
 import random
@@ -22,6 +24,7 @@ from importlib import metadata
 import math
 from math import gcd, isqrt
 from pathlib import Path
+from typing import Any
 
 def _package_version() -> str:
     """Installed package version, falling back to 'unknown' when run from a bare checkout."""
@@ -2890,7 +2893,8 @@ def cmd_repl() -> None:
         "           rsa_keygen, rsa_encrypt, rsa_decrypt, rsa_crack,\n"
         "           dh_keygen, dh_derive, dh_crack, jacobi_symbol, solovay_strassen,\n"
         "           discrete_log (dlog), mobius, sigma, tau, factorize, is_prime,\n"
-        "           factordb_lookup, factordb_submit, factordb_stats, factordb_recent, ..."
+        "           factordb_lookup, factordb_submit, factordb_stats, factordb_recent,\n"
+        "           factordb_graph, factordb_graph_node, factordb_graph_path, ..."
     )
     print(banner)
     namespace = {
@@ -2957,8 +2961,13 @@ def cmd_repl() -> None:
         "factordb_submit": factordb_submit,
         "factordb_stats": factordb_stats,
         "factordb_recent": factordb_recent,
+        "factordb_graph": factordb_graph,
+        "factordb_graph_catalog": factordb_graph_catalog,
+        "factordb_graph_node": factordb_graph_node,
+        "factordb_graph_path": factordb_graph_path,
         "format_factordb_lookup": format_factordb_lookup,
         "format_factordb_tree": format_factordb_tree,
+        "format_factordb_graph": format_factordb_graph,
     }
     code.interact(banner="", local=namespace, exitmsg="")
 
@@ -2978,8 +2987,35 @@ def _has_stdin_data() -> bool:
 _DEFAULT_FACTORDB_URL = "https://abhrankan.duckdns.org/crypto-api/v1/factordb"
 
 
+class FactorDbError(RuntimeError):
+    """Base error raised by FactorDB and Research Graph API client calls."""
+
+
+class FactorDbBadRequestError(FactorDbError):
+    """Raised when the API rejects invalid query parameters or payloads (HTTP 400)."""
+
+
+class FactorDbNotFoundError(FactorDbError):
+    """Raised when a requested node or FactorDB record does not exist (HTTP 404)."""
+
+
+class FactorDbConnectionError(FactorDbError):
+    """Raised when connecting to or reading from the API fails."""
+
+
+class FactorDbTimeoutError(FactorDbConnectionError):
+    """Raised when a FactorDB or Research Graph HTTP request times out."""
+
+
+class FactorDbResponseError(FactorDbError):
+    """Raised when the API returns malformed JSON or an unexpected schema."""
+
+
 def _resolve_factordb_url(api_url: str | None = None) -> str:
-    base = api_url or os.environ.get("FOXMATH_FACTORDB_URL") or _DEFAULT_FACTORDB_URL
+    base = (api_url or os.environ.get("FOXMATH_FACTORDB_URL") or _DEFAULT_FACTORDB_URL).strip()
+    parsed = urllib.parse.urlparse(base)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"FactorDB API URL must use http:// or https://: {base!r}")
     return base.rstrip("/")
 
 
@@ -2990,6 +3026,7 @@ def _factordb_request(
     payload: dict | None = None,
     api_url: str | None = None,
     auth: tuple[str, str] | None = None,
+    include_env_auth: bool = True,
     timeout: float = 10.0,
 ):
     url = f"{_resolve_factordb_url(api_url)}{path}"
@@ -3000,7 +3037,7 @@ def _factordb_request(
         headers["Content-Type"] = "application/json"
 
     creds = auth
-    if creds is None:
+    if creds is None and include_env_auth:
         env_user = os.environ.get("FOXMATH_FACTORDB_USER")
         env_pass = os.environ.get("FOXMATH_FACTORDB_PASS")
         if env_user and env_pass is not None:
@@ -3012,16 +3049,32 @@ def _factordb_request(
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            raw = resp.read()
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
         try:
             detail = json.loads(body).get("error", body)
         except Exception:
             detail = body or exc.reason
-        raise RuntimeError(f"FactorDB HTTP {exc.code}: {detail}") from exc
+        msg = f"FactorDB HTTP {exc.code}: {detail}"
+        if exc.code == 400:
+            raise FactorDbBadRequestError(msg) from exc
+        if exc.code == 404:
+            raise FactorDbNotFoundError(msg) from exc
+        raise FactorDbError(msg) from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"FactorDB connection failed: {exc.reason}") from exc
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            raise FactorDbTimeoutError(f"FactorDB request timed out: {exc.reason}") from exc
+        raise FactorDbConnectionError(f"FactorDB connection failed: {exc.reason}") from exc
+    except (TimeoutError, socket.timeout) as exc:
+        raise FactorDbTimeoutError(f"FactorDB request timed out: {exc}") from exc
+    except OSError as exc:
+        raise FactorDbConnectionError(f"FactorDB connection failed: {exc}") from exc
+
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise FactorDbResponseError(f"FactorDB returned invalid JSON: {exc}") from exc
 
 
 def factordb_lookup(n: int | str, api_url: str | None = None, timeout: float = 10.0) -> dict:
@@ -3143,6 +3196,544 @@ def format_factordb_recent(entries: list) -> str:
         digits = entry.get("digits", len(n_val))
         status = entry.get("status", "?")
         lines.append(f"{status:3}  {digits:>4}d  {n_val}")
+    return "\n".join(lines)
+
+
+def _require_dict(obj: Any, ctx: str) -> dict[str, Any]:
+    if not isinstance(obj, dict):
+        raise FactorDbResponseError(f"Invalid Research Graph response ({ctx}): expected object")
+    return obj
+
+
+def _require_str(obj: dict[str, Any], key: str, ctx: str) -> str:
+    val = obj.get(key)
+    if not isinstance(val, str):
+        raise FactorDbResponseError(f"Invalid Research Graph response ({ctx}.{key}): expected string")
+    return val
+
+
+def _require_opt_str(obj: dict[str, Any], key: str, ctx: str) -> str | None:
+    val = obj.get(key)
+    if val is not None and not isinstance(val, str):
+        raise FactorDbResponseError(f"Invalid Research Graph response ({ctx}.{key}): expected string or null")
+    return val
+
+
+def _require_int(obj: dict[str, Any], key: str, ctx: str) -> int:
+    val = obj.get(key)
+    if not isinstance(val, int) or isinstance(val, bool):
+        raise FactorDbResponseError(f"Invalid Research Graph response ({ctx}.{key}): expected integer")
+    return val
+
+
+def _require_bool(obj: dict[str, Any], key: str, ctx: str) -> bool:
+    val = obj.get(key)
+    if not isinstance(val, bool):
+        raise FactorDbResponseError(f"Invalid Research Graph response ({ctx}.{key}): expected boolean")
+    return val
+
+
+def _require_list(obj: dict[str, Any], key: str, ctx: str) -> list[Any]:
+    val = obj.get(key)
+    if not isinstance(val, list):
+        raise FactorDbResponseError(f"Invalid Research Graph response ({ctx}.{key}): expected array")
+    return val
+
+
+def _require_str_tuple(obj: dict[str, Any], key: str, ctx: str) -> tuple[str, ...]:
+    items = _require_list(obj, key, ctx)
+    out: list[str] = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, str):
+            raise FactorDbResponseError(f"Invalid Research Graph response ({ctx}.{key}[{idx}]): expected string")
+        out.append(item)
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class GraphSummary:
+    """Aggregate counts returned alongside every Research Graph query."""
+
+    total_catalog_nodes: int
+    returned_nodes: int
+    returned_edges: int
+    category_counts: dict[str, int]
+
+    @classmethod
+    def from_dict(cls, raw: Any, ctx: str = "summary") -> GraphSummary:
+        obj = _require_dict(raw, ctx)
+        counts_raw = _require_dict(obj.get("category_counts"), f"{ctx}.category_counts")
+        counts: dict[str, int] = {}
+        for k, v in counts_raw.items():
+            if not isinstance(k, str) or not isinstance(v, int) or isinstance(v, bool):
+                raise FactorDbResponseError(
+                    f"Invalid Research Graph response ({ctx}.category_counts[{k!r}]): expected int"
+                )
+            counts[k] = v
+        return cls(
+            total_catalog_nodes=_require_int(obj, "total_catalog_nodes", ctx),
+            returned_nodes=_require_int(obj, "returned_nodes", ctx),
+            returned_edges=_require_int(obj, "returned_edges", ctx),
+            category_counts=counts,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total_catalog_nodes": self.total_catalog_nodes,
+            "returned_nodes": self.returned_nodes,
+            "returned_edges": self.returned_edges,
+            "category_counts": dict(self.category_counts),
+        }
+
+
+@dataclass(frozen=True)
+class GraphNode:
+    """A Research Graph entity (workbench, topic, method, record, guide, mission, or track)."""
+
+    id: str
+    category: str
+    kind: str
+    title: str
+    summary: str
+    page_path: str
+    graph_path: str
+    facts: tuple[str, ...]
+
+    @classmethod
+    def from_dict(cls, raw: Any, ctx: str = "node") -> GraphNode:
+        obj = _require_dict(raw, ctx)
+        return cls(
+            id=_require_str(obj, "id", ctx),
+            category=_require_str(obj, "category", ctx),
+            kind=_require_str(obj, "kind", ctx),
+            title=_require_str(obj, "title", ctx),
+            summary=_require_str(obj, "summary", ctx),
+            page_path=_require_str(obj, "page_path", ctx),
+            graph_path=_require_str(obj, "graph_path", ctx),
+            facts=_require_str_tuple(obj, "facts", ctx),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "category": self.category,
+            "kind": self.kind,
+            "title": self.title,
+            "summary": self.summary,
+            "page_path": self.page_path,
+            "graph_path": self.graph_path,
+            "facts": list(self.facts),
+        }
+
+
+@dataclass(frozen=True)
+class GraphEdge:
+    """A weighted relationship between two Research Graph items (`from_id` maps JSON `'from'`)."""
+
+    from_id: str
+    to: str | None
+    to_kind: str
+    label: str
+    href: str
+    score: int
+    reason: str
+
+    @classmethod
+    def from_dict(cls, raw: Any, ctx: str = "edge") -> GraphEdge:
+        obj = _require_dict(raw, ctx)
+        return cls(
+            from_id=_require_str(obj, "from", ctx),
+            to=_require_opt_str(obj, "to", ctx),
+            to_kind=_require_str(obj, "to_kind", ctx),
+            label=_require_str(obj, "label", ctx),
+            href=_require_str(obj, "href", ctx),
+            score=_require_int(obj, "score", ctx),
+            reason=_require_str(obj, "reason", ctx),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "from": self.from_id,
+            "to": self.to,
+            "to_kind": self.to_kind,
+            "label": self.label,
+            "href": self.href,
+            "score": self.score,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class GraphTrailStep:
+    """One step along a suggested Research Graph study trail."""
+
+    node_id: str | None
+    kind: str
+    label: str
+    href: str
+    note: str
+
+    @classmethod
+    def from_dict(cls, raw: Any, ctx: str = "trail_step") -> GraphTrailStep:
+        obj = _require_dict(raw, ctx)
+        return cls(
+            node_id=_require_opt_str(obj, "node_id", ctx),
+            kind=_require_str(obj, "kind", ctx),
+            label=_require_str(obj, "label", ctx),
+            href=_require_str(obj, "href", ctx),
+            note=_require_str(obj, "note", ctx),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "kind": self.kind,
+            "label": self.label,
+            "href": self.href,
+            "note": self.note,
+        }
+
+
+@dataclass(frozen=True)
+class GraphTrail:
+    """A suggested multi-step study route associated with an active node."""
+
+    title: str
+    summary: str
+    steps: tuple[GraphTrailStep, ...]
+    cta_href: str
+    cta_label: str
+
+    @classmethod
+    def from_dict(cls, raw: Any, ctx: str = "trail") -> GraphTrail:
+        obj = _require_dict(raw, ctx)
+        steps_raw = _require_list(obj, "steps", ctx)
+        steps = tuple(GraphTrailStep.from_dict(item, f"{ctx}.steps[{i}]") for i, item in enumerate(steps_raw))
+        return cls(
+            title=_require_str(obj, "title", ctx),
+            summary=_require_str(obj, "summary", ctx),
+            steps=steps,
+            cta_href=_require_str(obj, "cta_href", ctx),
+            cta_label=_require_str(obj, "cta_label", ctx),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "title": self.title,
+            "summary": self.summary,
+            "steps": [step.to_dict() for step in self.steps],
+            "cta_href": self.cta_href,
+            "cta_label": self.cta_label,
+        }
+
+
+@dataclass(frozen=True)
+class GraphPathHop:
+    """One weighted transition along a path-finder route (`from_id` maps JSON `'from'`)."""
+
+    from_id: str
+    to: str
+    to_kind: str
+    to_label: str
+    to_href: str
+    score: int
+    reason: str
+
+    @classmethod
+    def from_dict(cls, raw: Any, ctx: str = "path_hop") -> GraphPathHop:
+        obj = _require_dict(raw, ctx)
+        return cls(
+            from_id=_require_str(obj, "from", ctx),
+            to=_require_str(obj, "to", ctx),
+            to_kind=_require_str(obj, "to_kind", ctx),
+            to_label=_require_str(obj, "to_label", ctx),
+            to_href=_require_str(obj, "to_href", ctx),
+            score=_require_int(obj, "score", ctx),
+            reason=_require_str(obj, "reason", ctx),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "from": self.from_id,
+            "to": self.to,
+            "to_kind": self.to_kind,
+            "to_label": self.to_label,
+            "to_href": self.to_href,
+            "score": self.score,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class GraphPath:
+    """Weighted route result returned in `'path'` mode (`from_id` maps JSON `'from'`)."""
+
+    from_id: str
+    to: str
+    found: bool
+    hop_count: int
+    total_score: int
+    hops: tuple[GraphPathHop, ...]
+
+    @classmethod
+    def from_dict(cls, raw: Any, ctx: str = "path") -> GraphPath:
+        obj = _require_dict(raw, ctx)
+        hops_raw = _require_list(obj, "hops", ctx)
+        hops = tuple(GraphPathHop.from_dict(item, f"{ctx}.hops[{i}]") for i, item in enumerate(hops_raw))
+        return cls(
+            from_id=_require_str(obj, "from", ctx),
+            to=_require_str(obj, "to", ctx),
+            found=_require_bool(obj, "found", ctx),
+            hop_count=_require_int(obj, "hop_count", ctx),
+            total_score=_require_int(obj, "total_score", ctx),
+            hops=hops,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "from": self.from_id,
+            "to": self.to,
+            "found": self.found,
+            "hop_count": self.hop_count,
+            "total_score": self.total_score,
+            "hops": [hop.to_dict() for hop in self.hops],
+        }
+
+
+@dataclass(frozen=True)
+class GraphResponse:
+    """Validated payload returned by `GET /v1/factordb/graph`."""
+
+    mode: str
+    level: str
+    category_filter: str | None
+    summary: GraphSummary
+    active_node: GraphNode | None
+    nodes: tuple[GraphNode, ...]
+    edges: tuple[GraphEdge, ...]
+    trails: tuple[GraphTrail, ...]
+    path: GraphPath | None
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> GraphResponse:
+        obj = _require_dict(raw, "root")
+        mode = _require_str(obj, "mode", "root")
+        if mode not in ("catalog", "node", "path"):
+            raise FactorDbResponseError(f"Invalid Research Graph response (root.mode): unexpected {mode!r}")
+        level = _require_str(obj, "level", "root")
+        if level not in ("beginner", "intermediate", "advanced"):
+            raise FactorDbResponseError(f"Invalid Research Graph response (root.level): unexpected {level!r}")
+
+        active_raw = obj.get("active_node")
+        active_node = GraphNode.from_dict(active_raw, "active_node") if active_raw is not None else None
+        if mode == "node" and active_node is None:
+            raise FactorDbResponseError("Invalid Research Graph response (root.active_node): required in node mode")
+
+        path_raw = obj.get("path")
+        path = GraphPath.from_dict(path_raw, "path") if path_raw is not None else None
+        if mode == "path" and path is None:
+            raise FactorDbResponseError("Invalid Research Graph response (root.path): required in path mode")
+
+        nodes = tuple(GraphNode.from_dict(item, f"nodes[{i}]") for i, item in enumerate(_require_list(obj, "nodes", "root")))
+        edges = tuple(GraphEdge.from_dict(item, f"edges[{i}]") for i, item in enumerate(_require_list(obj, "edges", "root")))
+        trails = tuple(
+            GraphTrail.from_dict(item, f"trails[{i}]") for i, item in enumerate(_require_list(obj, "trails", "root"))
+        )
+
+        return cls(
+            mode=mode,
+            level=level,
+            category_filter=_require_opt_str(obj, "category_filter", "root"),
+            summary=GraphSummary.from_dict(obj.get("summary")),
+            active_node=active_node,
+            nodes=nodes,
+            edges=edges,
+            trails=trails,
+            path=path,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "level": self.level,
+            "category_filter": self.category_filter,
+            "summary": self.summary.to_dict(),
+            "active_node": self.active_node.to_dict() if self.active_node is not None else None,
+            "nodes": [node.to_dict() for node in self.nodes],
+            "edges": [edge.to_dict() for edge in self.edges],
+            "trails": [trail.to_dict() for trail in self.trails],
+            "path": self.path.to_dict() if self.path is not None else None,
+        }
+
+
+def _clean_opt_query_str(value: str | None, name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{name} must not be empty")
+    return stripped
+
+
+def factordb_graph(
+    node: str | None = None,
+    *,
+    from_node: str | None = None,
+    to_node: str | None = None,
+    category: str | None = None,
+    level: str | None = None,
+    limit: int | None = None,
+    api_url: str | None = None,
+    timeout: float = 10.0,
+) -> GraphResponse:
+    """Query the crypto-lab Research Graph JSON endpoint (`/v1/factordb/graph`)."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be a positive finite number")
+
+    node_clean = _clean_opt_query_str(node, "node")
+    from_clean = _clean_opt_query_str(from_node, "from_node")
+    to_clean = _clean_opt_query_str(to_node, "to_node")
+    category_clean = _clean_opt_query_str(category, "category")
+    level_clean = _clean_opt_query_str(level, "level")
+
+    if node_clean is not None and (from_clean is not None or to_clean is not None):
+        raise ValueError("Cannot combine 'node' with 'from_node'/'to_node'")
+    if (from_clean is None) != (to_clean is None):
+        raise ValueError("Both 'from_node' and 'to_node' are required for path mode")
+
+    params: list[tuple[str, str]] = []
+    if node_clean is not None:
+        params.append(("node", node_clean))
+    if from_clean is not None and to_clean is not None:
+        params.append(("from", from_clean))
+        params.append(("to", to_clean))
+    if category_clean is not None:
+        params.append(("category", category_clean))
+    if level_clean is not None:
+        params.append(("level", level_clean))
+    if limit is not None:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit must be a positive integer")
+        params.append(("limit", str(limit)))
+
+    query = urllib.parse.urlencode(params)
+    path = f"/graph?{query}" if query else "/graph"
+    raw = _factordb_request(path, api_url=api_url, include_env_auth=False, timeout=timeout)
+    return GraphResponse.from_dict(raw)
+
+
+def factordb_graph_catalog(
+    category: str | None = None,
+    *,
+    level: str | None = None,
+    limit: int | None = None,
+    api_url: str | None = None,
+    timeout: float = 10.0,
+) -> GraphResponse:
+    """Fetch Research Graph nodes and summary counts in catalog mode."""
+    return factordb_graph(category=category, level=level, limit=limit, api_url=api_url, timeout=timeout)
+
+
+def factordb_graph_node(
+    node: str,
+    *,
+    category: str | None = None,
+    level: str | None = None,
+    limit: int | None = None,
+    api_url: str | None = None,
+    timeout: float = 10.0,
+) -> GraphResponse:
+    """Fetch a single Research Graph node with its scored connections and trails."""
+    node_clean = _clean_opt_query_str(node, "node")
+    if node_clean is None:
+        raise ValueError("node is required")
+    return factordb_graph(node=node_clean, category=category, level=level, limit=limit, api_url=api_url, timeout=timeout)
+
+
+def factordb_graph_path(
+    from_node: str,
+    to_node: str,
+    *,
+    level: str | None = None,
+    limit: int | None = None,
+    api_url: str | None = None,
+    timeout: float = 10.0,
+) -> GraphResponse:
+    """Fetch the weighted Research Graph route between two node IDs."""
+    from_clean = _clean_opt_query_str(from_node, "from_node")
+    to_clean = _clean_opt_query_str(to_node, "to_node")
+    if from_clean is None or to_clean is None:
+        raise ValueError("Both from_node and to_node are required")
+    return factordb_graph(from_node=from_clean, to_node=to_clean, level=level, limit=limit, api_url=api_url, timeout=timeout)
+
+
+def format_factordb_graph(data: GraphResponse | dict[str, Any]) -> str:
+    """Format a Research Graph response for readable terminal display."""
+    resp = data if isinstance(data, GraphResponse) else GraphResponse.from_dict(data)
+    cat_note = f", category={resp.category_filter}" if resp.category_filter else ""
+    lines = [
+        f"Research Graph ({resp.mode} mode, level={resp.level}{cat_note})",
+        (
+            f"Summary: {resp.summary.returned_nodes}/{resp.summary.total_catalog_nodes} nodes, "
+            f"{resp.summary.returned_edges} edges"
+        ),
+    ]
+
+    if resp.mode == "node" and resp.active_node is not None:
+        active = resp.active_node
+        lines.extend(
+            [
+                "",
+                f"[{active.id}] {active.title} ({active.kind})",
+                active.summary,
+            ]
+        )
+        if active.facts:
+            lines.append("Facts: " + " | ".join(active.facts))
+        if resp.edges:
+            lines.append("")
+            lines.append("Connections:")
+            for edge in resp.edges:
+                target = edge.to or edge.to_kind
+                lines.append(f"  -> [{target}] {edge.label} (+{edge.score}) — {edge.reason}")
+        if resp.trails:
+            lines.append("")
+            lines.append("Suggested Trails:")
+            for trail in resp.trails:
+                lines.append(f"  * {trail.title}: {trail.summary}")
+                for idx, step in enumerate(trail.steps, start=1):
+                    lines.append(f"      {idx}. {step.label} ({step.kind}) — {step.note}")
+    elif resp.mode == "path" and resp.path is not None:
+        path = resp.path
+        lines.append("")
+        if not path.found:
+            lines.append(f"No route found between {path.from_id} and {path.to}.")
+        else:
+            lines.append(
+                f"Route: {path.from_id} -> {path.to} ({path.hop_count} hops, total score {path.total_score})"
+            )
+            for idx, hop in enumerate(path.hops, start=1):
+                lines.append(
+                    f"  {idx}. {hop.from_id} -> {hop.to} [{hop.to_label}] (+{hop.score}) — {hop.reason}"
+                )
+    else:
+        if resp.summary.category_counts:
+            counts = ", ".join(f"{cat}:{cnt}" for cat, cnt in resp.summary.category_counts.items())
+            lines.append(f"Categories: {counts}")
+        if resp.nodes:
+            lines.append("")
+            lines.append("Nodes:")
+            for node in resp.nodes:
+                lines.append(f"  [{node.id}] {node.title} — {node.summary}")
+        if resp.edges:
+            lines.append("")
+            lines.append("Edges:")
+            for edge in resp.edges:
+                target = edge.to or edge.to_kind
+                lines.append(f"  {edge.from_id} -> [{target}] {edge.label} (+{edge.score}) — {edge.reason}")
+
     return "\n".join(lines)
 
 
@@ -3495,6 +4086,26 @@ def main():
     recent_cmd.add_argument("--limit", type=int, default=20, help="Maximum records to display (default: 20)")
     recent_cmd.add_argument("--api-url", type=str, default=None, help="Override FactorDB API base URL")
     recent_cmd.add_argument("--timeout", type=float, default=10.0, help="HTTP timeout in seconds (default: 10)")
+
+    graph_cmd = subparsers.add_parser("graph", help="Explore the crypto-lab Research Graph API")
+    graph_cmd.add_argument("--node", type=str, default=None, help="Inspect a graph node ID (e.g. workbench:gnfs)")
+    graph_cmd.add_argument("--from", dest="from_node", type=str, default=None, help="Origin node ID for path finder")
+    graph_cmd.add_argument("--to", dest="to_node", type=str, default=None, help="Destination node ID for path finder")
+    graph_cmd.add_argument(
+        "--category",
+        type=str,
+        default=None,
+        help="Filter nodes by category (all, workbench, topic, method, record, guide, mission, track)",
+    )
+    graph_cmd.add_argument(
+        "--level",
+        type=str,
+        default=None,
+        help="Adaptive difficulty level (beginner, intermediate, advanced)",
+    )
+    graph_cmd.add_argument("--limit", type=int, default=None, help="Maximum items to return (1-500)")
+    graph_cmd.add_argument("--api-url", type=str, default=None, help="Override FactorDB API base URL")
+    graph_cmd.add_argument("--timeout", type=float, default=10.0, help="HTTP timeout in seconds (default: 10)")
 
     args = parser.parse_args(argv)
 
@@ -4226,6 +4837,21 @@ def main():
             result.update({"command": "recent", "entries": entries})
             if not json_output:
                 print(format_factordb_recent(entries))
+
+        elif cmd == "graph" or args.command == "graph":
+            graph = factordb_graph(
+                node=args.node,
+                from_node=args.from_node,
+                to_node=args.to_node,
+                category=args.category,
+                level=args.level,
+                limit=args.limit,
+                api_url=args.api_url,
+                timeout=args.timeout,
+            )
+            result.update({"command": "graph", **graph.to_dict()})
+            if not json_output:
+                print(format_factordb_graph(graph))
 
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
