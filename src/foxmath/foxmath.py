@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 from dataclasses import dataclass
+import http.client
 import os
 import socket
 import sys
@@ -3019,6 +3020,11 @@ def _resolve_factordb_url(api_url: str | None = None) -> str:
     return base.rstrip("/")
 
 
+_FACTORDB_RETRYABLE_STATUS = frozenset({500, 502, 503, 504})
+_DEFAULT_FACTORDB_RETRIES = 2
+_DEFAULT_FACTORDB_BACKOFF = 0.25
+
+
 def _factordb_request(
     path: str,
     *,
@@ -3028,7 +3034,17 @@ def _factordb_request(
     auth: tuple[str, str] | None = None,
     include_env_auth: bool = True,
     timeout: float = 10.0,
+    retries: int = _DEFAULT_FACTORDB_RETRIES,
+    backoff: float = _DEFAULT_FACTORDB_BACKOFF,
 ):
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+        raise ValueError("retries must be a non-negative integer")
+    if isinstance(backoff, bool) or not isinstance(backoff, (int, float)) or not math.isfinite(backoff) or backoff < 0:
+        raise ValueError("backoff must be a non-negative finite number")
+
+    method_upper = method.upper()
+    max_attempts = 1 + (retries if method_upper == "GET" else 0)
+
     url = f"{_resolve_factordb_url(api_url)}{path}"
     headers = {"Accept": "application/json", "User-Agent": f"foxmath/{_package_version()}"}
     data = None
@@ -3046,30 +3062,46 @@ def _factordb_request(
         token = base64.b64encode(f"{creds[0]}:{creds[1]}".encode("utf-8")).decode("ascii")
         headers["Authorization"] = f"Basic {token}"
 
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
+    req = urllib.request.Request(url, data=data, headers=headers, method=method_upper)
+    raw = b""
+    for attempt in range(max_attempts):
+        can_retry = attempt < max_attempts - 1
         try:
-            detail = json.loads(body).get("error", body)
-        except Exception:
-            detail = body or exc.reason
-        msg = f"FactorDB HTTP {exc.code}: {detail}"
-        if exc.code == 400:
-            raise FactorDbBadRequestError(msg) from exc
-        if exc.code == 404:
-            raise FactorDbNotFoundError(msg) from exc
-        raise FactorDbError(msg) from exc
-    except urllib.error.URLError as exc:
-        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
-            raise FactorDbTimeoutError(f"FactorDB request timed out: {exc.reason}") from exc
-        raise FactorDbConnectionError(f"FactorDB connection failed: {exc.reason}") from exc
-    except (TimeoutError, socket.timeout) as exc:
-        raise FactorDbTimeoutError(f"FactorDB request timed out: {exc}") from exc
-    except OSError as exc:
-        raise FactorDbConnectionError(f"FactorDB connection failed: {exc}") from exc
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+            break
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            if can_retry and exc.code in _FACTORDB_RETRYABLE_STATUS:
+                time.sleep(backoff * (2 ** attempt))
+                continue
+            try:
+                detail = json.loads(body).get("error", body)
+            except Exception:
+                detail = body or exc.reason
+            msg = f"FactorDB HTTP {exc.code}: {detail}"
+            if exc.code == 400:
+                raise FactorDbBadRequestError(msg) from exc
+            if exc.code == 404:
+                raise FactorDbNotFoundError(msg) from exc
+            raise FactorDbError(msg) from exc
+        except urllib.error.URLError as exc:
+            if can_retry:
+                time.sleep(backoff * (2 ** attempt))
+                continue
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                raise FactorDbTimeoutError(f"FactorDB request timed out: {exc.reason}") from exc
+            raise FactorDbConnectionError(f"FactorDB connection failed: {exc.reason}") from exc
+        except (TimeoutError, socket.timeout) as exc:
+            if can_retry:
+                time.sleep(backoff * (2 ** attempt))
+                continue
+            raise FactorDbTimeoutError(f"FactorDB request timed out: {exc}") from exc
+        except (http.client.HTTPException, OSError) as exc:
+            if can_retry:
+                time.sleep(backoff * (2 ** attempt))
+                continue
+            raise FactorDbConnectionError(f"FactorDB connection failed: {exc}") from exc
 
     try:
         return json.loads(raw.decode("utf-8"))
@@ -3077,13 +3109,20 @@ def _factordb_request(
         raise FactorDbResponseError(f"FactorDB returned invalid JSON: {exc}") from exc
 
 
-def factordb_lookup(n: int | str, api_url: str | None = None, timeout: float = 10.0) -> dict:
+def factordb_lookup(
+    n: int | str,
+    api_url: str | None = None,
+    timeout: float = 10.0,
+    *,
+    retries: int = _DEFAULT_FACTORDB_RETRIES,
+    backoff: float = _DEFAULT_FACTORDB_BACKOFF,
+) -> dict:
     """Query the crypto-lab FactorDB lookup endpoint for integer n."""
     n_str = str(n).strip()
     if not n_str or not n_str.isdigit() or int(n_str) <= 0:
         raise ValueError("n must be a positive decimal integer")
     query = urllib.parse.urlencode({"n": n_str})
-    return _factordb_request(f"/lookup?{query}", api_url=api_url, timeout=timeout)
+    return _factordb_request(f"/lookup?{query}", api_url=api_url, timeout=timeout, retries=retries, backoff=backoff)
 
 
 def factordb_submit(
@@ -3109,20 +3148,32 @@ def factordb_submit(
         api_url=api_url,
         auth=auth,
         timeout=timeout,
+        retries=0,
     )
 
 
-def factordb_stats(api_url: str | None = None, timeout: float = 10.0) -> dict:
+def factordb_stats(
+    api_url: str | None = None,
+    timeout: float = 10.0,
+    *,
+    retries: int = _DEFAULT_FACTORDB_RETRIES,
+    backoff: float = _DEFAULT_FACTORDB_BACKOFF,
+) -> dict:
     """Fetch aggregate FactorDB statistics from crypto-lab."""
-    return _factordb_request("/stats", api_url=api_url, timeout=timeout)
+    return _factordb_request("/stats", api_url=api_url, timeout=timeout, retries=retries, backoff=backoff)
 
 
 def factordb_recent(
-    limit: int = 20, api_url: str | None = None, timeout: float = 10.0
+    limit: int = 20,
+    api_url: str | None = None,
+    timeout: float = 10.0,
+    *,
+    retries: int = _DEFAULT_FACTORDB_RETRIES,
+    backoff: float = _DEFAULT_FACTORDB_BACKOFF,
 ) -> list[dict]:
     """Fetch recently updated FactorDB records from crypto-lab."""
     query = urllib.parse.urlencode({"limit": limit})
-    return _factordb_request(f"/recent?{query}", api_url=api_url, timeout=timeout)
+    return _factordb_request(f"/recent?{query}", api_url=api_url, timeout=timeout, retries=retries, backoff=backoff)
 
 
 def format_factordb_lookup(data: dict) -> str:
@@ -3587,6 +3638,8 @@ def factordb_graph(
     limit: int | None = None,
     api_url: str | None = None,
     timeout: float = 10.0,
+    retries: int = _DEFAULT_FACTORDB_RETRIES,
+    backoff: float = _DEFAULT_FACTORDB_BACKOFF,
 ) -> GraphResponse:
     """Query the crypto-lab Research Graph JSON endpoint (`/v1/factordb/graph`)."""
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
@@ -3620,7 +3673,14 @@ def factordb_graph(
 
     query = urllib.parse.urlencode(params)
     path = f"/graph?{query}" if query else "/graph"
-    raw = _factordb_request(path, api_url=api_url, include_env_auth=False, timeout=timeout)
+    raw = _factordb_request(
+        path,
+        api_url=api_url,
+        include_env_auth=False,
+        timeout=timeout,
+        retries=retries,
+        backoff=backoff,
+    )
     return GraphResponse.from_dict(raw)
 
 
@@ -3631,9 +3691,19 @@ def factordb_graph_catalog(
     limit: int | None = None,
     api_url: str | None = None,
     timeout: float = 10.0,
+    retries: int = _DEFAULT_FACTORDB_RETRIES,
+    backoff: float = _DEFAULT_FACTORDB_BACKOFF,
 ) -> GraphResponse:
     """Fetch Research Graph nodes and summary counts in catalog mode."""
-    return factordb_graph(category=category, level=level, limit=limit, api_url=api_url, timeout=timeout)
+    return factordb_graph(
+        category=category,
+        level=level,
+        limit=limit,
+        api_url=api_url,
+        timeout=timeout,
+        retries=retries,
+        backoff=backoff,
+    )
 
 
 def factordb_graph_node(
@@ -3644,12 +3714,23 @@ def factordb_graph_node(
     limit: int | None = None,
     api_url: str | None = None,
     timeout: float = 10.0,
+    retries: int = _DEFAULT_FACTORDB_RETRIES,
+    backoff: float = _DEFAULT_FACTORDB_BACKOFF,
 ) -> GraphResponse:
     """Fetch a single Research Graph node with its scored connections and trails."""
     node_clean = _clean_opt_query_str(node, "node")
     if node_clean is None:
         raise ValueError("node is required")
-    return factordb_graph(node=node_clean, category=category, level=level, limit=limit, api_url=api_url, timeout=timeout)
+    return factordb_graph(
+        node=node_clean,
+        category=category,
+        level=level,
+        limit=limit,
+        api_url=api_url,
+        timeout=timeout,
+        retries=retries,
+        backoff=backoff,
+    )
 
 
 def factordb_graph_path(
@@ -3660,13 +3741,24 @@ def factordb_graph_path(
     limit: int | None = None,
     api_url: str | None = None,
     timeout: float = 10.0,
+    retries: int = _DEFAULT_FACTORDB_RETRIES,
+    backoff: float = _DEFAULT_FACTORDB_BACKOFF,
 ) -> GraphResponse:
     """Fetch the weighted Research Graph route between two node IDs."""
     from_clean = _clean_opt_query_str(from_node, "from_node")
     to_clean = _clean_opt_query_str(to_node, "to_node")
     if from_clean is None or to_clean is None:
         raise ValueError("Both from_node and to_node are required")
-    return factordb_graph(from_node=from_clean, to_node=to_clean, level=level, limit=limit, api_url=api_url, timeout=timeout)
+    return factordb_graph(
+        from_node=from_clean,
+        to_node=to_clean,
+        level=level,
+        limit=limit,
+        api_url=api_url,
+        timeout=timeout,
+        retries=retries,
+        backoff=backoff,
+    )
 
 
 def format_factordb_graph(data: GraphResponse | dict[str, Any]) -> str:

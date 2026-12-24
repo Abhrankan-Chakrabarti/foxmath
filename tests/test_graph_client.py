@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.parse
 
 SRC_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -182,13 +183,30 @@ class TestResearchGraphClient(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.requests: list[dict] = []
+        cls.flaky_counts: dict[str, int] = {}
 
         class GraphHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                parsed = urllib.parse.urlparse(self.path)
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                cls.requests.append(
+                    {
+                        "method": "POST",
+                        "path": parsed.path,
+                        "params": {},
+                        "auth": self.headers.get("Authorization"),
+                    }
+                )
+                self._send_json(503, {"error": "Service temporarily unavailable"})
+
             def do_GET(self):
                 parsed = urllib.parse.urlparse(self.path)
                 params = urllib.parse.parse_qs(parsed.query)
                 cls.requests.append(
                     {
+                        "method": "GET",
                         "path": parsed.path,
                         "params": params,
                         "auth": self.headers.get("Authorization"),
@@ -225,6 +243,31 @@ class TestResearchGraphClient(unittest.TestCase):
                     return
                 if node == "bad:schema":
                     self._send_json(200, {"mode": "catalog", "level": "intermediate"})
+                    return
+                if node == "flaky:5xx":
+                    count = cls.flaky_counts.get(node, 0) + 1
+                    cls.flaky_counts[node] = count
+                    if count == 1:
+                        self._send_json(503, {"error": "Service unavailable"})
+                        return
+                    if count == 2:
+                        self._send_json(502, {"error": "Bad gateway"})
+                        return
+                    self._send_json(200, NODE_PAYLOAD)
+                    return
+                if node == "always:503":
+                    self._send_json(503, {"error": "Still unavailable"})
+                    return
+                if node == "flaky:drop":
+                    count = cls.flaky_counts.get(node, 0) + 1
+                    cls.flaky_counts[node] = count
+                    if count == 1:
+                        try:
+                            self.connection.close()
+                        except OSError:
+                            pass
+                        return
+                    self._send_json(200, NODE_PAYLOAD)
                     return
 
                 if node is not None:
@@ -327,7 +370,7 @@ class TestResearchGraphClient(unittest.TestCase):
         self.assertIn("404", str(ctx_404.exception))
 
         with self.assertRaises(foxmath.FactorDbTimeoutError) as ctx_timeout:
-            foxmath.factordb_graph_node("slow:timeout", api_url=self.base_url, timeout=0.05)
+            foxmath.factordb_graph_node("slow:timeout", api_url=self.base_url, timeout=0.05, retries=0)
         self.assertIsInstance(ctx_timeout.exception, foxmath.FactorDbConnectionError)
 
         # Bind an ephemeral socket and immediately close it for a deterministic refused port.
@@ -336,7 +379,7 @@ class TestResearchGraphClient(unittest.TestCase):
         closed_port = sock.getsockname()[1]
         sock.close()
         with self.assertRaises(foxmath.FactorDbConnectionError):
-            foxmath.factordb_graph_catalog(api_url=f"http://127.0.0.1:{closed_port}", timeout=0.5)
+            foxmath.factordb_graph_catalog(api_url=f"http://127.0.0.1:{closed_port}", timeout=0.5, retries=0)
 
         with self.assertRaises(foxmath.FactorDbResponseError):
             foxmath.factordb_graph_node("bad:json", api_url=self.base_url)
@@ -425,6 +468,76 @@ class TestResearchGraphClient(unittest.TestCase):
         )
         self.assertEqual(proc_404.returncode, 1)
         self.assertIn("HTTP 404", proc_404.stderr)
+
+    def test_get_retries_transient_5xx_and_connection_reset_with_backoff(self):
+        self.__class__.flaky_counts.clear()
+        with mock.patch("foxmath.foxmath.time.sleep") as sleep_mock:
+            node_resp = foxmath.factordb_graph_node(
+                "flaky:5xx",
+                api_url=self.base_url,
+                retries=2,
+                backoff=0.1,
+            )
+        self.assertEqual(node_resp.active_node.id, "workbench:gnfs")
+        self.assertEqual(self.__class__.flaky_counts["flaky:5xx"], 3)
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [0.1, 0.2])
+
+        self.__class__.requests.clear()
+        with mock.patch("foxmath.foxmath.time.sleep") as sleep_mock:
+            with self.assertRaises(foxmath.FactorDbError) as ctx_503:
+                foxmath.factordb_graph_node(
+                    "always:503",
+                    api_url=self.base_url,
+                    retries=2,
+                    backoff=0.05,
+                )
+        self.assertIn("HTTP 503", str(ctx_503.exception))
+        self.assertEqual(len(self.__class__.requests), 3)
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [0.05, 0.1])
+
+        self.__class__.flaky_counts.clear()
+        with mock.patch("foxmath.foxmath.time.sleep") as sleep_mock:
+            dropped = foxmath.factordb_graph_node(
+                "flaky:drop",
+                api_url=self.base_url,
+                retries=2,
+                backoff=0.05,
+            )
+        self.assertEqual(dropped.active_node.id, "workbench:gnfs")
+        self.assertEqual(self.__class__.flaky_counts["flaky:drop"], 2)
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [0.05])
+
+    def test_non_retryable_4xx_and_post_submit_fail_fast(self):
+        self.__class__.requests.clear()
+        with mock.patch("foxmath.foxmath.time.sleep") as sleep_mock:
+            with self.assertRaises(foxmath.FactorDbBadRequestError):
+                foxmath.factordb_graph_catalog(category="invalid", api_url=self.base_url, retries=3, backoff=0.5)
+        self.assertEqual(len(self.__class__.requests), 1)
+        sleep_mock.assert_not_called()
+
+        self.__class__.requests.clear()
+        with mock.patch("foxmath.foxmath.time.sleep") as sleep_mock:
+            with self.assertRaises(foxmath.FactorDbNotFoundError):
+                foxmath.factordb_graph_node("unknown:xyz", api_url=self.base_url, retries=3, backoff=0.5)
+        self.assertEqual(len(self.__class__.requests), 1)
+        sleep_mock.assert_not_called()
+
+        self.__class__.requests.clear()
+        with mock.patch("foxmath.foxmath.time.sleep") as sleep_mock:
+            with self.assertRaises(foxmath.FactorDbError) as ctx_post:
+                foxmath.factordb_submit(15, [3, 5], api_url=self.base_url, auth=("u", "p"))
+        self.assertIn("HTTP 503", str(ctx_post.exception))
+        self.assertEqual(len(self.__class__.requests), 1)
+        sleep_mock.assert_not_called()
+
+        with self.assertRaises(ValueError):
+            foxmath.factordb_graph_catalog(retries=-1, api_url=self.base_url)
+        with self.assertRaises(ValueError):
+            foxmath.factordb_graph_catalog(retries=True, api_url=self.base_url)
+        with self.assertRaises(ValueError):
+            foxmath.factordb_graph_catalog(backoff=-0.1, api_url=self.base_url)
+        with self.assertRaises(ValueError):
+            foxmath.factordb_graph_catalog(backoff=float("nan"), api_url=self.base_url)
 
 
 if __name__ == "__main__":
