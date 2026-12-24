@@ -317,6 +317,157 @@ def predict_factor(
         start_iter=start_iter,
     )
 
+def _lucas_v(k: int, v: int, n: int) -> int:
+    """Compute Lucas sequence term V_k(v, 1) mod n via binary ladder."""
+    if k == 0:
+        return 2 % n
+    v_mod = v % n
+    if k == 1:
+        return v_mod
+    x = v_mod
+    y = (x * x - 2) % n
+    for bit in bin(k)[3:]:
+        if bit == "1":
+            x = (x * y - v_mod) % n
+            y = (y * y - 2) % n
+        else:
+            y = (x * y - v_mod) % n
+            x = (x * x - 2) % n
+    return x
+
+
+def williams_pp1(
+    n: int,
+    b1: int = 1000,
+    p_seed: int = 3,
+    max_seeds: int = 10,
+) -> dict:
+    """Factor an integer n using Williams's p + 1 algorithm (binary Lucas chain).
+
+    Targets composites with a prime factor p where p + 1 is b1-smooth and
+    Jacobi(P^2 - 4, p) = -1. Tries up to max_seeds Lucas parameters starting at p_seed.
+    """
+    if isinstance(n, str):
+        data = n.strip()
+        n = int(data, 16) if data.startswith(("0x", "0X")) else int(data)
+
+    if isinstance(n, bool) or not isinstance(n, int):
+        raise TypeError("n must be an integer")
+    if n < 2:
+        raise ValueError("n must be an integer >= 2")
+    if isinstance(b1, bool) or not isinstance(b1, int) or b1 < 2:
+        raise ValueError("b1 must be an integer >= 2")
+    if isinstance(p_seed, bool) or not isinstance(p_seed, int) or p_seed < 3:
+        raise ValueError("p_seed must be an integer >= 3")
+    if isinstance(max_seeds, bool) or not isinstance(max_seeds, int) or max_seeds < 1:
+        raise ValueError("max_seeds must be an integer >= 1")
+
+    start_time = time.perf_counter()
+
+    def _result_found(factor: int, stage: int, cur_p: int, seeds_tested: int, steps: int, message: str) -> dict:
+        p = min(factor, n // factor)
+        q = n // p
+        pp1_factors = factorize(p + 1)
+        return {
+            "n": n,
+            "factor": p,
+            "cofactor": q,
+            "success": True,
+            "stage": stage,
+            "b1": b1,
+            "p_seed": cur_p,
+            "seeds_tested": seeds_tested,
+            "p_plus_1": p + 1,
+            "p_plus_1_factors": pp1_factors,
+            "p_plus_1_expression": format_factorization(pp1_factors),
+            "steps": steps,
+            "message": message,
+            "elapsed_us": int((time.perf_counter() - start_time) * 1_000_000),
+        }
+
+    if n % 2 == 0:
+        return _result_found(2, 0, p_seed, 0, 0, "n is even; factor 2 found immediately")
+
+    if is_prime(n):
+        return {
+            "n": n,
+            "factor": None,
+            "cofactor": None,
+            "success": False,
+            "stage": None,
+            "b1": b1,
+            "p_seed": p_seed,
+            "seeds_tested": 0,
+            "p_plus_1": None,
+            "p_plus_1_factors": None,
+            "p_plus_1_expression": None,
+            "steps": 0,
+            "message": f"n = {n} is already prime",
+            "elapsed_us": int((time.perf_counter() - start_time) * 1_000_000),
+        }
+
+    # Sieve primes up to b1 once across all candidate Lucas parameters.
+    sieve = [True] * (b1 + 1)
+    sieve[0] = sieve[1] = False
+    for i in range(2, isqrt(b1) + 1):
+        if sieve[i]:
+            sieve[i * i :: i] = [False] * len(sieve[i * i :: i])
+    primes = [i for i, is_p in enumerate(sieve) if is_p]
+
+    steps = 0
+    last_p = p_seed
+    for seed_idx in range(max_seeds):
+        cur_p = p_seed + seed_idx
+        last_p = cur_p
+        g0 = gcd(cur_p * cur_p - 4, n)
+        if 1 < g0 < n:
+            return _result_found(
+                g0,
+                0,
+                cur_p,
+                seed_idx + 1,
+                steps,
+                f"Discriminant P^2 - 4 for P = {cur_p} shares factor with n",
+            )
+
+        v = cur_p % n
+        for q in primes:
+            steps += 1
+            pk = q
+            while pk * q <= b1:
+                pk *= q
+            v = _lucas_v(pk, v, n)
+            g = gcd(v - 2, n)
+            if 1 < g < n:
+                return _result_found(
+                    g,
+                    1,
+                    cur_p,
+                    seed_idx + 1,
+                    steps,
+                    f"Factor found in Stage 1 with P = {cur_p}",
+                )
+            if g == n:
+                break
+
+    return {
+        "n": n,
+        "factor": None,
+        "cofactor": None,
+        "success": False,
+        "stage": None,
+        "b1": b1,
+        "p_seed": last_p,
+        "seeds_tested": max_seeds,
+        "p_plus_1": None,
+        "p_plus_1_factors": None,
+        "p_plus_1_expression": None,
+        "steps": steps,
+        "message": f"No factor found within B1 = {b1} across {max_seeds} Lucas parameter(s)",
+        "elapsed_us": int((time.perf_counter() - start_time) * 1_000_000),
+    }
+
+
 def pollard_pm1(
     n: int,
     b1: int = 1000,
@@ -2950,6 +3101,8 @@ def cmd_repl() -> None:
         "ecdlp": ecdlp,
         "pollard_pm1": pollard_pm1,
         "pm1": pollard_pm1,
+        "williams_pp1": williams_pp1,
+        "pp1": williams_pp1,
         "lenstra_ecm": lenstra_ecm,
         "ecm": lenstra_ecm,
         "dixon_factor": dixon_factor,
@@ -4114,6 +4267,13 @@ def main():
     pm1_cmd.add_argument("-a", "--base", type=int, default=2, help="Base a (default: 2)")
     _add_factordb_loop_args(pm1_cmd)
 
+    pp1_cmd = subparsers.add_parser("pp1", help="Williams's p + 1 integer factorization")
+    pp1_cmd.add_argument("n", type=int, help="Integer to factor (n >= 2)")
+    pp1_cmd.add_argument("--b1", type=int, default=1000, help="Stage 1 smoothness bound (default: 1000)")
+    pp1_cmd.add_argument("--p", dest="p_seed", type=int, default=3, help="Starting Lucas parameter P (default: 3)")
+    pp1_cmd.add_argument("--seeds", type=int, default=10, help="Maximum Lucas parameters P to try (default: 10)")
+    _add_factordb_loop_args(pp1_cmd)
+
     # Lenstra's ECM
     ecm_cmd = subparsers.add_parser("ecm", help="Lenstra's elliptic curve factorization (ECM)")
     ecm_cmd.add_argument("n", type=int, help="Integer to factor (n >= 2)")
@@ -4728,6 +4888,34 @@ def main():
                         print(f"Stage:        {res['stage']}")
                         print(f"Bounds:       B1 = {res['b1']}, B2 = {res['b2']}")
                         print(f"p - 1:        {res['p_minus_1']} = {res['p_minus_1_expression']}")
+                        print(f"Steps:        {res['steps']}")
+                        print(f"Time:         {res['elapsed_us']} µs")
+                        if submitted is not None:
+                            print(f"Submitted to FactorDB: Status={submitted.get('status')}")
+                    else:
+                        print(res["message"])
+
+        elif cmd == "pp1" or args.command == "pp1":
+            preflight = _try_factordb_preflight(args.n, args)
+            if preflight is not None:
+                result.update({"command": "pp1", "factordb_hit": True, **preflight})
+                if not json_output:
+                    print(format_factordb_lookup(preflight))
+            else:
+                res = williams_pp1(args.n, b1=args.b1, p_seed=args.p_seed, max_seeds=args.seeds)
+                submitted = _try_factordb_submit(args.n, [res["factor"]] if res.get("success") else [], "pp1", args)
+                result.update({"command": "pp1", **res})
+                if submitted is not None:
+                    result["factordb_submitted"] = True
+                    result["factordb"] = submitted
+                if not json_output:
+                    if res["success"]:
+                        print(f"Factor found: p = {res['factor']}")
+                        print(f"Cofactor:     q = {res['cofactor']}")
+                        print(f"Stage:        {res['stage']}")
+                        print(f"Bound:        B1 = {res['b1']}")
+                        print(f"Lucas P:      {res['p_seed']} (tested {res['seeds_tested']})")
+                        print(f"p + 1:        {res['p_plus_1']} = {res['p_plus_1_expression']}")
                         print(f"Steps:        {res['steps']}")
                         print(f"Time:         {res['elapsed_us']} µs")
                         if submitted is not None:
